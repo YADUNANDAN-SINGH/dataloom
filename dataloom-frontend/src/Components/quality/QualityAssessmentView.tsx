@@ -6,21 +6,29 @@ import type {
 } from "../../api/quality";
 import type { QualityRunEntry } from "../../context/QualityViewContext";
 import { usePanel } from "../../context/PanelContext";
+import type { OutlierFormInitialValues } from "../forms/transformFormProps";
 
 const SEVERITY_ORDER: IssueSeverity[] = ["critical", "high", "medium", "low"];
 
 /**
- * Docked form (by registered panel name) that applies each fixable operation,
- * with a clean button label. Operations without a form (review outliers, edit
- * mistyped values) get no action button.
+ * Docked form(s) (by registered panel name) that apply each fixable operation,
+ * with clean button labels. Missing-value remediations ("Fill or drop ...")
+ * expose both FillEmptyForm and DropNaForm. Operations without a form (edit
+ * mistyped or pattern-violating values) get no action button.
  */
-const OPERATION_ACTION: Record<string, { panel: string; label: string }> = {
-  dropDuplicate: { panel: "DropDuplicateForm", label: "Drop duplicates" },
-  fillEmpty: { panel: "FillEmptyForm", label: "Fill empty" },
-  castDataType: { panel: "CastDataTypeForm", label: "Cast type" },
-  trimWhitespace: { panel: "TrimWhitespaceForm", label: "Trim whitespace" },
-  stringReplace: { panel: "StringReplaceForm", label: "Replace values" },
-  standardizeDates: { panel: "StandardizeDatesForm", label: "Standardize dates" },
+const OPERATION_ACTIONS: Record<string, { panel: string; label: string }[]> = {
+  dropDuplicate: [{ panel: "DropDuplicateForm", label: "Drop duplicates" }],
+  handleOutliers: [{ panel: "HandleOutliersForm", label: "Handle outliers" }],
+  fillEmpty: [
+    { panel: "FillEmptyForm", label: "Fill empty" },
+    { panel: "DropNaForm", label: "Drop rows" },
+  ],
+  dropNa: [{ panel: "DropNaForm", label: "Drop rows" }],
+  castDataType: [{ panel: "CastDataTypeForm", label: "Cast type" }],
+  trimWhitespace: [{ panel: "TrimWhitespaceForm", label: "Trim whitespace" }],
+  stringReplace: [{ panel: "StringReplaceForm", label: "Replace values" }],
+  standardizeDates: [{ panel: "StandardizeDatesForm", label: "Standardize dates" }],
+  standardizeCase: [{ panel: "StandardizeCaseForm", label: "Standardize case" }],
 };
 
 const SEVERITY_STYLE: Record<IssueSeverity, { label: string; dot: string; badge: string }> = {
@@ -149,9 +157,31 @@ function IssueList({ issues }: { issues: QualityIssue[] }) {
   );
 }
 
-function RemediationList({ remediations }: { remediations: QualityRemediation[] }) {
+function RemediationList({
+  remediations,
+  outlierMethod,
+  outlierSensitivity,
+}: {
+  remediations: QualityRemediation[];
+  outlierMethod?: QualityAssessment["outlier_method"];
+  outlierSensitivity?: QualityAssessment["outlier_sensitivity"];
+}) {
   const { openPanel } = usePanel();
   if (remediations.length === 0) return null;
+
+  const handleOpenRemediation = (remediation: QualityRemediation, panel: string) => {
+    if (remediation.operation === "handleOutliers") {
+      const prefill: OutlierFormInitialValues = {
+        ...(remediation.column ? { column: remediation.column } : {}),
+        ...(outlierMethod ? { method: outlierMethod } : {}),
+        ...(outlierSensitivity != null ? { sensitivity: outlierSensitivity } : {}),
+      };
+      openPanel(panel, prefill);
+      return;
+    }
+    openPanel(panel);
+  };
+
   return (
     <section>
       <h3 className="mb-2 text-xs font-medium uppercase tracking-wider text-muted-foreground">
@@ -160,8 +190,8 @@ function RemediationList({ remediations }: { remediations: QualityRemediation[] 
       <ul className="space-y-1">
         {/* suggestion mirrors its issue's detail, so it is unique within an assessment */}
         {remediations.map((remediation) => {
-          const action = remediation.operation
-            ? OPERATION_ACTION[remediation.operation]
+          const actions = remediation.operation
+            ? OPERATION_ACTIONS[remediation.operation]
             : undefined;
           return (
             <li
@@ -169,14 +199,19 @@ function RemediationList({ remediations }: { remediations: QualityRemediation[] 
               className="flex items-center justify-between gap-2 rounded-md border border-app-border bg-surface px-3 py-2 text-sm text-foreground shadow-xs"
             >
               <span className="min-w-0">{remediation.suggestion}</span>
-              {action && (
-                <button
-                  type="button"
-                  onClick={() => openPanel(action.panel)}
-                  className="shrink-0 rounded-md border border-app-border px-2 py-1 text-xs font-medium text-blue-600 dark:text-blue-400 transition-colors hover:border-blue-300 dark:hover:border-blue-500 hover:bg-accent-subtle"
-                >
-                  {action.label}
-                </button>
+              {actions && actions.length > 0 && (
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {actions.map((action) => (
+                    <button
+                      key={action.panel}
+                      type="button"
+                      onClick={() => handleOpenRemediation(remediation, action.panel)}
+                      className="rounded-md border border-app-border px-2 py-1 text-xs font-medium text-blue-600 dark:text-blue-400 transition-colors hover:border-blue-300 dark:hover:border-blue-500 hover:bg-accent-subtle"
+                    >
+                      {action.label}
+                    </button>
+                  ))}
+                </div>
               )}
             </li>
           );
@@ -220,7 +255,11 @@ export default function QualityAssessmentView({ assessment, history }: QualityAs
       <ScoreCard assessment={assessment} />
       <ColumnHealth scores={assessment.column_scores} />
       <IssueList issues={assessment.issues} />
-      <RemediationList remediations={assessment.remediations} />
+      <RemediationList
+        remediations={assessment.remediations}
+        outlierMethod={assessment.outlier_method}
+        outlierSensitivity={assessment.outlier_sensitivity}
+      />
       <HistoryStrip history={history} />
     </div>
   );

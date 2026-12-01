@@ -14,15 +14,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from app.schemas import MAX_MERGE_ROWS_LIMIT, JoinType
+from app.schemas import MAX_MERGE_ROWS_LIMIT, JoinType, validate_merge_suffixes
 from app.services.transformation_service import TransformationError
 from app.utils.pandas_helpers import map_dtype
 
 
 class MergeError(TransformationError):
     """Raised when a dataset merge or analysis fails due to invalid inputs or safety violations."""
-
-    pass
 
 
 class RelationshipType(StrEnum):
@@ -40,8 +38,7 @@ def _normalize_key_list(keys: list[str] | str | None) -> list[str]:
     if keys is None:
         return []
     if isinstance(keys, str):
-        parts = [k.strip() for k in keys.split(",") if k.strip()]
-        return parts
+        return [k.strip() for k in keys.split(",") if k.strip()]
     return [str(k).strip() for k in keys if str(k).strip()]
 
 
@@ -280,29 +277,27 @@ def analyze_merge(
     # Sample unmatched keys for diagnostics (sampled from original dataframe columns)
     if len(left_keys) == 1:
         orig_l = left_df[left_keys[0]]
-        unmatched_l_sample = [
-            item for item in orig_l[~matched_left_mask & left_valid_mask].drop_duplicates().head(max_unmatched_samples)
-        ]
+        unmatched_l_sample = list(
+            orig_l[~matched_left_mask & left_valid_mask].drop_duplicates().head(max_unmatched_samples)
+        )
     else:
         orig_l_tuples = list(zip(*(left_df[k] for k in left_keys), strict=False))
         orig_l = pd.Series(orig_l_tuples, index=left_df.index)
-        unmatched_l_sample = [
-            item for item in orig_l[~matched_left_mask & left_valid_mask].drop_duplicates().head(max_unmatched_samples)
-        ]
+        unmatched_l_sample = list(
+            orig_l[~matched_left_mask & left_valid_mask].drop_duplicates().head(max_unmatched_samples)
+        )
 
     if len(right_keys) == 1:
         orig_r = right_df[right_keys[0]]
-        unmatched_r_sample = [
-            item
-            for item in orig_r[~matched_right_mask & right_valid_mask].drop_duplicates().head(max_unmatched_samples)
-        ]
+        unmatched_r_sample = list(
+            orig_r[~matched_right_mask & right_valid_mask].drop_duplicates().head(max_unmatched_samples)
+        )
     else:
         orig_r_tuples = list(zip(*(right_df[k] for k in right_keys), strict=False))
         orig_r = pd.Series(orig_r_tuples, index=right_df.index)
-        unmatched_r_sample = [
-            item
-            for item in orig_r[~matched_right_mask & right_valid_mask].drop_duplicates().head(max_unmatched_samples)
-        ]
+        unmatched_r_sample = list(
+            orig_r[~matched_right_mask & right_valid_mask].drop_duplicates().head(max_unmatched_samples)
+        )
 
     # Format sample keys for JSON serialization
     def _format_sample(k):
@@ -375,6 +370,15 @@ def merge_dataframes(
     ):
         raise MergeError(f"max_rows_limit must be an integer between 1 and {MAX_MERGE_ROWS_LIMIT}.")
 
+    # Identical or empty suffixes make pandas emit duplicate column names:
+    # the key-recombination block then fails with an uncatchable-at-endpoint
+    # ValueError (HTTP 500), and a committed cross join poisons the project
+    # with duplicate labels. Validate here so replay paths are covered too.
+    try:
+        suffixes = tuple(validate_merge_suffixes(tuple(suffixes)))
+    except ValueError as e:
+        raise MergeError(str(e)) from e
+
     how_str = how.value if hasattr(how, "value") else str(how).lower()
     valid_joins = {j.value for j in JoinType}
     if how_str not in valid_joins:
@@ -425,18 +429,24 @@ def merge_dataframes(
         result.drop(columns=["__loom_shadow_L", "__loom_shadow_R"], inplace=True)
 
         if left_keys == right_keys:
-            for k in left_keys:
-                c_l = f"{k}{suffixes[0]}"
-                c_r = f"{k}{suffixes[1]}"
-                if c_l in result.columns and c_r in result.columns:
-                    result[k] = result[c_l].combine_first(result[c_r])
-                    result.drop(columns=[c_l, c_r], inplace=True)
-                    if k in left_df.columns:
-                        cols = list(result.columns)
-                        cols.remove(k)
-                        orig_idx = min(list(left_df.columns).index(k), len(cols))
-                        cols.insert(orig_idx, k)
-                        result = result[cols]
+            # Recombine the duplicated key columns back into one. A pandas
+            # failure here (e.g. overlapping suffix handling on an unusual
+            # schema) must surface as a client error, not escape as a 500.
+            try:
+                for k in left_keys:
+                    c_l = f"{k}{suffixes[0]}"
+                    c_r = f"{k}{suffixes[1]}"
+                    if c_l in result.columns and c_r in result.columns:
+                        result[k] = result[c_l].combine_first(result[c_r])
+                        result.drop(columns=[c_l, c_r], inplace=True)
+                        if k in left_df.columns:
+                            cols = list(result.columns)
+                            cols.remove(k)
+                            orig_idx = min(list(left_df.columns).index(k), len(cols))
+                            cols.insert(orig_idx, k)
+                            result = result[cols]
+            except (ValueError, TypeError, MemoryError) as exc:
+                raise MergeError(f"Failed to reconcile merge key columns: {exc}") from exc
 
     if len(result) > max_rows_limit:
         raise MergeError(

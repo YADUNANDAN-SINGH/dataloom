@@ -2,7 +2,9 @@
 
 import hashlib
 import secrets
+import uuid
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import patch
 
 from app import models
@@ -231,6 +233,27 @@ class TestProfileManagement:
         assert response.status_code == 200, response.text
         assert db.query(models.User).filter(models.User.id == test_user.id).first() is None
         assert db.query(models.Project).count() == 0
+
+    def test_delete_account_removes_project_inventory_files(self, client, test_user, db):
+        """Deleting an account must remove ProjectFile rows and stored inventory files on disk."""
+        project_id = _upload(client)
+        add_resp = client.post(
+            f"/projects/{project_id}/files",
+            files={"file": ("extra.csv", b"name,age\nBob,25\n", "text/csv")},
+        )
+        assert add_resp.status_code == 200, add_resp.text
+
+        project_file = db.query(models.ProjectFile).filter_by(project_id=uuid.UUID(project_id)).one()
+        stored_path = Path(project_file.file_path)
+        assert stored_path.exists()
+
+        response = client.request("DELETE", "/auth/me", json={"password": "testpassword"})
+
+        assert response.status_code == 200, response.text
+        assert db.query(models.User).filter(models.User.id == test_user.id).first() is None
+        assert db.query(models.Project).count() == 0
+        assert db.query(models.ProjectFile).filter_by(project_id=uuid.UUID(project_id)).count() == 0
+        assert not stored_path.exists()
 
     def test_delete_account_requires_auth(self, anon_client):
         response = anon_client.request(
@@ -485,3 +508,23 @@ def test_rate_limit_http_429(anon_client, monkeypatch):
     assert "Retry-After" in r3.headers
     retry_after = int(r3.headers["Retry-After"])
     assert retry_after > 0
+
+
+def test_signup_race_returns_409_not_500(anon_client, db, monkeypatch):
+    """A signup that loses the TOCTOU race gets 409, not 500.
+
+    Simulates the race deterministically: the existence check misses a user
+    that a concurrent request has already committed, so the insert hits the
+    unique constraint. Real threads can't do this here, because every test
+    request shares one Session and one SQLite connection.
+    """
+    from app.services import auth_service
+
+    payload = {"email": "race-toc@example.com", "password": "Str0ngPass!123"}
+    assert anon_client.post("/auth/signup", json=payload).status_code == 201
+
+    monkeypatch.setattr(auth_service, "get_user_by_email", lambda *_: None)
+    response = anon_client.post("/auth/signup", json=payload)
+
+    assert response.status_code == 409
+    assert db.query(models.User).filter(models.User.email == payload["email"]).count() == 1

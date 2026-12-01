@@ -51,9 +51,17 @@ export const ADD_FILE = "addFile";
 export const ADD_FORMULA_COLUMN = "addFormulaCol";
 /** Rewrite a date column into a single consistent format */
 export const STANDARDIZE_DATES = "standardizeDates";
+/** Convert text column values to a consistent case format */
+export const STANDARDIZE_CASE = "standardizeCase";
 /** Detect and remediate statistical outliers */
 export const HANDLE_OUTLIERS = "handleOutliers";
 /** Scale and normalize numeric column values */
 export const SCALE_NUMERIC = "scaleNumeric";
 /** Clamp numeric column values within lower and/or upper bounds */
 export const CLIP_NUMERIC = "clipNumeric";
+/** Categorical encoding operations */
+export const ENCODE_CATEGORICAL = "encodeCategorical";
+/** Apply a mathematical function to a numeric column */
+export const MATH_TRANSFORM = "mathTransform";
+/** Numeric binning and discretization operations */
+export const BIN_NUMERIC = "binNumeric";

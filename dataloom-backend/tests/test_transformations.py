@@ -3,6 +3,7 @@
 import numpy as np
 import pandas as pd
 import pytest
+from fastapi import HTTPException
 
 from app.services.transformation_service import (
     TransformationError,
@@ -22,6 +23,7 @@ from app.services.transformation_service import (
     get_column_type,
     pivot_table,
     rename_column,
+    standardize_case,
     standardize_dates,
     string_replace,
     trim_whitespace,
@@ -41,6 +43,37 @@ def sample_df():
 
 
 class TestFilter:
+    def test_filter_equals_mixed_type_object_column(self):
+        df = pd.DataFrame({"id": pd.Series([1, "2", 3, 4], dtype=object), "city": ["Paris", "London", "Rome", "Oslo"]})
+        assert apply_filter(df, "id", "=", "1")["city"].tolist() == ["Paris"]
+        assert apply_filter(df, "id", "=", "3")["city"].tolist() == ["Rome"]
+        assert apply_filter(df, "id", "=", "2")["city"].tolist() == ["London"]
+
+    def test_filter_not_equals_mixed_type_object_column(self):
+        df = pd.DataFrame({"id": pd.Series([1, "2", 3, 4], dtype=object)})
+        assert len(apply_filter(df, "id", "!=", "2")) == 3
+        assert len(apply_filter(df, "id", "!=", "1")) == 3
+
+    def test_filter_uses_exact_column_when_names_differ_by_whitespace(self):
+        df = pd.DataFrame([[1, 10], [2, 20], [3, 30]], columns=["Score ", "Score"])
+
+        first = apply_filter(df, "Score ", "=", "1")
+        second = apply_filter(df, "Score", "=", "10")
+
+        assert first.to_dict("records") == [{"Score ": 1, "Score": 10}]
+        assert second.to_dict("records") == [{"Score ": 1, "Score": 10}]
+
+    def test_filter_ambiguous_stripped_name_raises(self):
+        df = pd.DataFrame([[1, 10]], columns=["Score ", " Score"])
+
+        with pytest.raises(TransformationError, match="ambiguous"):
+            apply_filter(df, "Score", "=", "1")
+
+    def test_filter_matches_stripped_name_when_unique(self):
+        df = pd.DataFrame({"Score ": [1, 2]})
+
+        assert apply_filter(df, "Score", "=", "2")["Score "].tolist() == [2]
+
     def test_filter_equals_string_case_insensitive(self, sample_df):
         df = pd.DataFrame({"Payment_Type": ["Cash", "CASH", "cash", "CARD"]})
         result = apply_filter(df, "Payment_Type", "=", "cash")
@@ -619,6 +652,50 @@ class TestChangeCellValue:
         # Column is upcast to object so None can coexist with remaining ints.
         assert result["age"].dtype == object
 
+    def test_clear_boolean_cell_stores_missing_value_and_keeps_dtype(self):
+        df = pd.DataFrame(
+            {
+                "name": ["A", "B", "C"],
+                "active": [True, False, True],
+            }
+        )
+
+        result = change_cell_value(df, 1, 2, "")
+
+        # The cleared cell is a real missing value, and the column stays boolean
+        # (pandas' nullable boolean dtype) instead of raising.
+        assert pd.isna(result.iloc[1]["active"])
+        assert bool(result.iloc[0]["active"]) is True
+        assert bool(result.iloc[2]["active"]) is True
+        assert pd.api.types.is_bool_dtype(result["active"].dtype)
+
+    def test_clear_boolean_cell_accepts_none(self):
+        df = pd.DataFrame({"active": [True, False]})
+
+        result = change_cell_value(df, 0, 1, None)
+
+        assert pd.isna(result.iloc[0]["active"])
+        assert pd.api.types.is_bool_dtype(result["active"].dtype)
+
+    def test_clear_cell_on_nullable_boolean_column_keeps_missing_value(self):
+        df = pd.DataFrame({"active": pd.array([True, None, False], dtype="boolean")})
+
+        result = change_cell_value(df, 2, 1, "")
+
+        assert pd.isna(result.iloc[1]["active"])
+        assert pd.isna(result.iloc[2]["active"])
+        assert bool(result.iloc[0]["active"]) is True
+        assert result["active"].dtype == "boolean"
+
+    def test_replay_clear_boolean_cell(self):
+        df = pd.DataFrame({"active": [True, False, True]})
+        details = {"change_cell_value": {"row_index": 1, "col_index": 1, "fill_value": ""}}
+
+        result = apply_logged_transformation(df, "changeCellValue", details)
+
+        assert pd.isna(result.iloc[1]["active"])
+        assert pd.api.types.is_bool_dtype(result["active"].dtype)
+
     def test_decimal_edit_preserves_large_integers(self):
         df = pd.DataFrame(
             {
@@ -729,6 +806,30 @@ class TestFillEmpty:
         df = pd.DataFrame({"flag": pd.array([True, None, False], dtype="boolean")})
         with pytest.raises(TransformationError, match="boolean"):
             fill_empty(df, fill_value="5", column_index=0, strategy="custom")
+
+    def test_fill_custom_text_on_object_bool_column_raises(self):
+        # A CSV boolean column with a missing value reads as object dtype
+        # holding plain Python bools, so the bool-dtype guard never saw it:
+        # filling "abc" silently rewrote the column as [True, "abc", False].
+        df = pd.DataFrame({"flag": [True, None, False]})
+        assert str(df["flag"].dtype) == "object"
+        with pytest.raises(TransformationError, match="boolean"):
+            fill_empty(df, fill_value="abc", column_index=0, strategy="custom")
+        with pytest.raises(TransformationError, match="boolean"):
+            fill_empty(df, fill_value="5", column_index=0, strategy="custom")
+
+    def test_fill_custom_bool_token_on_object_bool_column(self):
+        # A recognised boolean token still fills, parsed to a real bool.
+        df = pd.DataFrame({"flag": [True, None, False]})
+        result = fill_empty(df, fill_value="yes", column_index=0, strategy="custom")
+        assert result["flag"].tolist() == [True, True, False]
+        assert all(isinstance(v, bool) for v in result["flag"])
+
+    def test_fill_custom_text_on_plain_object_column_still_fills(self):
+        # The object-bool detection must not over-reject genuine text columns.
+        df = pd.DataFrame({"s": ["a", None, "c"]})
+        result = fill_empty(df, fill_value="x", column_index=0, strategy="custom")
+        assert result["s"].tolist() == ["a", "x", "c"]
 
     def test_fill_custom_date_string_on_datetime_column_preserves_dtype(self):
         df = pd.DataFrame({"when": pd.to_datetime(["2024-01-01", None, "2024-01-03"])})
@@ -880,8 +981,42 @@ class TestFillEmpty:
         result = fill_empty(df, column_index=0, strategy="median")
         assert result["score"].iloc[1] == 15.33
 
-        # datetime column
+    @pytest.mark.parametrize("strategy", ["mean", "median"])
+    def test_fill_empty_stat_fractional_on_nullable_int64_promotes_to_float(self, strategy):
+        df = pd.DataFrame({"val": pd.Series([1, 2, pd.NA], dtype="Int64")})
+        result = fill_empty(df, column_index=0, strategy=strategy)
+        assert result["val"].tolist() == [1.0, 2.0, 1.5]
+        assert pd.api.types.is_float_dtype(result["val"])
 
+    @pytest.mark.parametrize("strategy", ["mean", "median"])
+    def test_fill_empty_stat_integral_on_nullable_int64_preserves_dtype(self, strategy):
+        df = pd.DataFrame({"val": pd.Series([1, 3, pd.NA], dtype="Int64")})
+        result = fill_empty(df, column_index=0, strategy=strategy)
+        assert result["val"].tolist() == [1, 3, 2]
+        assert str(result["val"].dtype) == "Int64"
+
+    @pytest.mark.parametrize("strategy", ["mean", "median"])
+    def test_fill_empty_stat_no_nulls_on_nullable_int64_preserves_dtype(self, strategy):
+        df = pd.DataFrame({"val": pd.Series([1, 2], dtype="Int64")})
+        result = fill_empty(df, column_index=0, strategy=strategy)
+        assert result["val"].tolist() == [1, 2]
+        assert str(result["val"].dtype) == "Int64"
+
+    def test_replay_cast_to_integer_then_fill_empty_mean(self):
+        df = pd.DataFrame({"val": ["1", "2", None]})
+        df = apply_logged_transformation(
+            df, "castDataType", {"cast_data_type_params": {"column": "val", "target_type": "integer"}}
+        )
+        df = apply_logged_transformation(df, "fillEmpty", {"fill_empty_params": {"index": 0, "strategy": "mean"}})
+        assert df["val"].tolist() == [1.0, 2.0, 1.5]
+
+    def test_replay_add_row_then_fill_empty_mean(self):
+        df = pd.DataFrame({"val": [1, 2]})
+        df = apply_logged_transformation(df, "addRow", {"row_params": {"index": 2}})
+        df = apply_logged_transformation(df, "fillEmpty", {"fill_empty_params": {"index": 0, "strategy": "mean"}})
+        assert df["val"].tolist() == [1.0, 2.0, 1.5]
+
+    # datetime column
     def test_datetime_cell_with_valid_date_preserves_dtype(self):
         df = pd.DataFrame(
             {
@@ -1063,10 +1198,25 @@ class TestAdvancedQuery:
         result = advanced_query(sample_df, "age in [25, 35]")
         assert len(result) == 2
 
+    def test_query_giant_constant_power_rejected_without_evaluating(self, sample_df):
+        # Must fail fast at validation: evaluating 10 ** 10 ** 8 hangs.
+        from fastapi import HTTPException
+
+        with pytest.raises(HTTPException):
+            advanced_query(sample_df, "age > 10 ** 10 ** 8")
+
     def test_query_arithmetic_and_boolean(self, sample_df):
         result = advanced_query(sample_df, "age * 2 > 65")
         assert len(result) == 1
         assert result.iloc[0]["name"] == "Charlie"
+
+    def test_query_small_string_repetition_evaluates(self, sample_df):
+        result = advanced_query(sample_df, 'name == "a" * 1')
+        assert len(result) == 0
+
+    def test_query_huge_string_repetition_blocked(self, sample_df):
+        with pytest.raises(HTTPException):
+            advanced_query(sample_df, 'name == "a" * 100001')
 
 
 class TestPivotTable:
@@ -1132,6 +1282,36 @@ class TestPivotTable:
         df_float = pd.DataFrame({"grp": ["x", "x"], "cat": [1.0, "1.0"], "v": [10, 20]})
         with pytest.raises(TransformationError, match="duplicate column names"):
             pivot_table(df_float, "grp", "v", column="cat", aggfunc="sum")
+
+    def test_pivot_rejects_sum_on_text_column(self, pivot_df):
+        # pandas silently concatenates strings for sum, so pivoting the
+        # notes column with sum used to return joined values ("goodbad").
+        with pytest.raises(TransformationError, match="Cannot sum text column"):
+            pivot_table(pivot_df, "city", "notes", aggfunc="sum")
+
+    def test_pivot_sum_still_works_on_object_dtype_integers(self):
+        # A mixed-type upload can leave an all-integer column as object
+        # dtype; the text guard must not reject those values.
+        df = pd.DataFrame(
+            {
+                "city": ["a", "a", "b"],
+                "qty": pd.Series([10, 20, 30], dtype=object),
+            }
+        )
+        result = pivot_table(df, "city", "qty", aggfunc="sum")
+        assert list(result["qty"]) == [30, 30]
+
+    def test_pivot_rejects_sum_on_mixed_number_and_string_column(self, pivot_df):
+        # The main edge of the isinstance scan: an object column holding
+        # both numbers and strings must be rejected, not partially summed.
+        df = pd.DataFrame(
+            {
+                "city": ["a", "a", "b"],
+                "qty": pd.Series([10, "x", 30], dtype=object),
+            }
+        )
+        with pytest.raises(TransformationError, match="Cannot sum text column"):
+            pivot_table(df, "city", "qty", aggfunc="sum")
 
     def test_pivot_with_multiple_indices(self, pivot_df):
         result = pivot_table(pivot_df, "city, product", "sales", aggfunc="sum")
@@ -1376,6 +1556,121 @@ class TestTrimWhitespace:
     def test_trim_column_not_found(self, sample_df):
         with pytest.raises(TransformationError, match="not found"):
             trim_whitespace(sample_df, "nonexistent")
+
+
+class TestStandardizeCase:
+    def test_lowercase_specific_column(self):
+        df = pd.DataFrame({"name": ["ALICE", "BoB", "charlie"], "city": ["NYC", "LA", "SF"]})
+        result = standardize_case(df, "name", "lower")
+        assert result["name"].tolist() == ["alice", "bob", "charlie"]
+        assert result["city"].tolist() == ["NYC", "LA", "SF"]
+
+    def test_uppercase_specific_column(self):
+        df = pd.DataFrame({"name": ["alice", "BoB", "CHARLIE"]})
+        result = standardize_case(df, "name", "upper")
+        assert result["name"].tolist() == ["ALICE", "BOB", "CHARLIE"]
+
+    def test_title_case_specific_column(self):
+        df = pd.DataFrame({"city": ["new york", "LOS ANGELES", "sAn fRaNcIsCo"]})
+        result = standardize_case(df, "city", "title")
+        assert result["city"].tolist() == ["New York", "Los Angeles", "San Francisco"]
+
+    def test_title_case_handles_contractions_hyphens_and_ordinals(self):
+        df = pd.DataFrame(
+            {
+                "text": [
+                    "don't stop",
+                    "ALICE'S CAFE",
+                    "rock'n'roll",
+                    "jean-luc picard",
+                    "1st place",
+                    "  hello   world  ",
+                ]
+            }
+        )
+        result = standardize_case(df, "text", "title")
+        assert result["text"].tolist() == [
+            "Don't Stop",
+            "Alice's Cafe",
+            "Rock'n'roll",
+            "Jean-Luc Picard",
+            "1st Place",
+            "  Hello   World  ",
+        ]
+
+    def test_sentence_case_specific_column(self):
+        df = pd.DataFrame(
+            {
+                "notes": [
+                    "HELLO WORLD",
+                    "first sentence. SECOND SENTENCE! third?",
+                    "  leading space HERE",
+                    "user@EXAMPLE.com",
+                ]
+            }
+        )
+        result = standardize_case(df, "notes", "sentence")
+        assert result["notes"].tolist() == [
+            "Hello world",
+            "First sentence. Second sentence! Third?",
+            "  Leading space here",
+            "User@example.com",
+        ]
+
+    def test_all_string_columns(self):
+        df = pd.DataFrame(
+            {
+                "name": ["ALICE", "bOb"],
+                "city": ["new york", "CHICAGO"],
+                "age": [30, 25],
+                "active": [True, False],
+            }
+        )
+        result = standardize_case(df, "All string columns", "title")
+        assert result["name"].tolist() == ["Alice", "Bob"]
+        assert result["city"].tolist() == ["New York", "Chicago"]
+        assert result["age"].tolist() == [30, 25]
+        assert result["active"].tolist() == [True, False]
+
+    def test_preserves_missing_values(self):
+        df = pd.DataFrame({"name": ["ALICE", None, np.nan, "BoB"]})
+        result = standardize_case(df, "name", "lower")
+        assert result["name"].iloc[0] == "alice"
+        assert pd.isna(result["name"].iloc[1])
+        assert pd.isna(result["name"].iloc[2])
+        assert result["name"].iloc[3] == "bob"
+
+    def test_all_null_column_does_not_raise(self):
+        df = pd.DataFrame({"name": [np.nan, np.nan]})
+        assert standardize_case(df, "name", "lower")["name"].isna().all()
+
+    def test_does_not_mutate_input_dataframe(self):
+        df = pd.DataFrame({"name": ["ALICE", "Bob"]})
+        _ = standardize_case(df, "name", "lower")
+        assert df["name"].tolist() == ["ALICE", "Bob"]
+
+    def test_column_not_found_raises(self, sample_df):
+        with pytest.raises(TransformationError, match="not found"):
+            standardize_case(sample_df, "nonexistent", "lower")
+
+    def test_unsupported_case_type_raises(self, sample_df):
+        with pytest.raises(TransformationError, match="Unsupported case type"):
+            standardize_case(sample_df, "name", "camel")
+
+    def test_non_text_columns_raise(self):
+        df = pd.DataFrame(
+            {
+                "int_col": [1, 2],
+                "float_col": [1.5, 2.5],
+                "bool_col": [True, False],
+                "nullable_bool": pd.Series([True, None], dtype=object),
+                "date_col": pd.to_datetime(["2026-01-01", "2026-01-02"]),
+                "timedelta_col": pd.to_timedelta(["1 days", "2 days"]),
+            }
+        )
+        for col in ["int_col", "float_col", "bool_col", "nullable_bool", "date_col", "timedelta_col"]:
+            with pytest.raises(TransformationError, match="not a text column"):
+                standardize_case(df, col, "lower")
 
 
 class TestStandardizeDates:
@@ -1662,6 +1957,16 @@ class TestApplyLoggedTransformation:
             df,
             "trimWhitespace",
             {"trim_whitespace_params": {"column": "name"}},
+        )
+        assert result["name"].tolist() == ["Alice", "Bob"]
+
+    # --------------------------------------------------------- standardizeCase
+    def test_standardize_case(self):
+        df = pd.DataFrame({"name": ["ALICE", "bOb"], "age": [30, 25]})
+        result = apply_logged_transformation(
+            df,
+            "standardizeCase",
+            {"standardize_case_params": {"column": "name", "case_type": "title"}},
         )
         assert result["name"].tolist() == ["Alice", "Bob"]
 

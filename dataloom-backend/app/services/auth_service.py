@@ -4,10 +4,12 @@ import hashlib
 import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import bcrypt
 import jwt
-from sqlalchemy.exc import SQLAlchemyError
+from fastapi import HTTPException
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlmodel import Session
 
 from app import models
@@ -73,10 +75,21 @@ def get_user_by_id(db: Session, user_id: uuid.UUID) -> models.User | None:
 
 
 def create_user(db: Session, email: str, password: str) -> models.User:
-    """Create and persist a new user with a hashed password."""
+    """Create and persist a new user with a hashed password.
+
+    Raises:
+        HTTPException: 409 if the email is already taken. Covers the signup
+            TOCTOU race where two concurrent signups both pass the caller's
+            existence check before either insert commits.
+    """
     user = models.User(email=email, password_hash=hash_password(password))
     db.add(user)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        logger.info("Signup race for email=%s: unique constraint hit, returning 409.", email)
+        raise HTTPException(status_code=409, detail="An account with this email already exists") from None
     db.refresh(user)
     logger.info("Created user: id=%s", user.id)
     return user
@@ -192,7 +205,7 @@ def change_user_password(
 def delete_user_account(db: Session, user: models.User, password: str) -> None:
     """Delete a user account along with all owned projects, logs, undo steps, checkpoints, jobs, and files.
 
-    The database deletion (logs, undo steps, checkpoints, jobs, projects, user) happens in a single
+    The database deletion (checkpoints, logs, undo steps, jobs, projects, user) happens in a single
     transaction so a failure partway through leaves no orphaned records. File
     cleanup happens after the transaction commits, since filesystem operations
     cannot be rolled back alongside the DB transaction.
@@ -210,13 +223,23 @@ def delete_user_account(db: Session, user: models.User, password: str) -> None:
 
     project_ids = [project.project_id for project in user.projects]
     file_paths = [project.file_path for project in user.projects]
+    inventory_paths = [
+        row[0]
+        for row in db.query(models.ProjectFile.file_path).filter(models.ProjectFile.project_id.in_(project_ids)).all()
+    ]
 
     try:
+        # Checkpoints go before the log. A checkpoint's position points at a log
+        # row, and the foreign key rejects deleting that row while the
+        # checkpoint still references it.
+        db.query(models.Checkpoint).filter(models.Checkpoint.project_id.in_(project_ids)).delete(
+            synchronize_session=False
+        )
         db.query(models.ProjectChangeLog).filter(models.ProjectChangeLog.project_id.in_(project_ids)).delete(
             synchronize_session=False
         )
         db.query(models.UndoStep).filter(models.UndoStep.project_id.in_(project_ids)).delete(synchronize_session=False)
-        db.query(models.Checkpoint).filter(models.Checkpoint.project_id.in_(project_ids)).delete(
+        db.query(models.ProjectFile).filter(models.ProjectFile.project_id.in_(project_ids)).delete(
             synchronize_session=False
         )
         # Explicit rather than left to the FK cascade, which SQLite does not enforce.
@@ -238,6 +261,13 @@ def delete_user_account(db: Session, user: models.User, password: str) -> None:
             delete_project_files(file_path)
         except OSError:
             logger.exception("Failed to delete project files during account deletion: file_path=%s", file_path)
+    for inventory_path in inventory_paths:
+        try:
+            Path(inventory_path).unlink()
+        except FileNotFoundError:
+            logger.warning("Inventory file already missing during account deletion: %s", inventory_path)
+        except OSError:
+            logger.exception("Failed to delete inventory file during account deletion: path=%s", inventory_path)
     for project_id in project_ids:
         delete_project_snapshots(project_id)
 

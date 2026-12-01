@@ -19,6 +19,7 @@ const LABELS: Record<string, string> = {
   [OP.ADD_COLUMN]: "Add column",
   [OP.DELETE_COLUMN]: "Delete column",
   [OP.FILL_EMPTY]: "Fill empty",
+  [OP.HANDLE_OUTLIERS]: "Handle outliers",
   [OP.DROP_DUPLICATE]: "Drop duplicates",
   [OP.ADV_QUERY_FILTER]: "Advanced query",
   [OP.PIVOT_TABLES]: "Pivot table",
@@ -32,6 +33,8 @@ const LABELS: Record<string, string> = {
   [OP.STRING_REPLACE]: "Replace",
   [OP.ADD_FILE]: "Add file",
   [OP.ADD_FORMULA_COLUMN]: "Formula column",
+  [OP.STANDARDIZE_DATES]: "Standardize dates",
+  [OP.STANDARDIZE_CASE]: "Standardize case",
 };
 
 /** Friendly, title-cased name for an operation (falls back to the raw type). */
@@ -102,6 +105,11 @@ export function stepSummary(actionType: string, details: Details): string {
       const p = params(details);
       return str(p?.column);
     }
+    case OP.STANDARDIZE_CASE: {
+      const p = params(details);
+      if (!p?.column) return "";
+      return p.case_type ? `${str(p.column)} → ${str(p.case_type)}` : str(p.column);
+    }
     case OP.STRING_REPLACE: {
       const p = params(details);
       if (!p?.column) return "";
@@ -129,6 +137,11 @@ export function stepSummary(actionType: string, details: Details): string {
       const cols = str(p?.columns);
       return cols || "all columns";
     }
+    case OP.DROP_NA: {
+      const p = params(details);
+      const cols = Array.isArray(p?.columns) ? p.columns.map(str).filter(Boolean) : [];
+      return cols.length > 0 ? cols.join(", ") : "all columns";
+    }
     case OP.ADD_FORMULA_COLUMN: {
       const p = params(details);
       if (!p) return "";
@@ -139,6 +152,11 @@ export function stepSummary(actionType: string, details: Details): string {
     case OP.FILL_EMPTY: {
       const p = params(details);
       return p?.strategy ? str(p.strategy) : "";
+    }
+    case OP.HANDLE_OUTLIERS: {
+      const p = params(details);
+      if (!p?.column) return "";
+      return [str(p.column), str(p.method), str(p.action)].filter(Boolean).join(" · ");
     }
     default:
       return "";

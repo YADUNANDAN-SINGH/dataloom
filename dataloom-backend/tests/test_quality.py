@@ -210,6 +210,61 @@ class TestDetectInconsistentFormats:
         assert qs.detect_inconsistent_formats(df) == []
 
 
+class TestSampledGatesOnLargeColumns:
+    """Columns longer than the sample size take the sampled-gate paths.
+
+    The cases above use a handful of rows, so they never reach the gates.
+    """
+
+    ROWS = 5000
+
+    def _numbers(self, count):
+        return [str(index % 997) for index in range(count)]
+
+    def _dates(self, count):
+        return [str(day.date()) for day in pd.date_range("2020-01-01", periods=count, freq="D")]
+
+    def test_mostly_numeric_column_still_flags_offenders(self):
+        values = self._numbers(self.ROWS - 50) + ["oops"] * 50
+        issues = qs.detect_type_mismatches(pd.DataFrame({"v": values}))
+        assert len(issues) == 1
+        assert issues[0]["severity"] == "high"
+        assert issues[0]["count"] == 50
+
+    def test_fully_numeric_text_column_is_still_castable(self):
+        issues = qs.detect_type_mismatches(pd.DataFrame({"v": self._numbers(self.ROWS)}))
+        assert len(issues) == 1
+        assert issues[0]["severity"] == "medium"
+
+    def test_mostly_dates_column_still_flags_offenders(self):
+        values = self._dates(self.ROWS - 50) + ["not a date"] * 50
+        issues = qs.detect_type_mismatches(pd.DataFrame({"v": values}))
+        assert len(issues) == 1
+        assert issues[0]["severity"] == "high"
+        assert issues[0]["count"] == 50
+
+    def test_mixed_date_formats_still_flagged(self):
+        values = [d.replace("-", "/") if index % 3 == 0 else d for index, d in enumerate(self._dates(self.ROWS))]
+        issues = qs.detect_inconsistent_formats(pd.DataFrame({"d": values}))
+        assert len([i for i in issues if "date format" in i["detail"]]) == 1
+
+    def test_text_column_is_only_parsed_on_the_sample(self, monkeypatch):
+        parsed_lengths = []
+        real_to_numeric = pd.to_numeric
+
+        def spy(values, *args, **kwargs):
+            parsed_lengths.append(len(values))
+            return real_to_numeric(values, *args, **kwargs)
+
+        monkeypatch.setattr(pd, "to_numeric", spy)
+        df = pd.DataFrame({"order_id": [f"ORD-{index:07d}" for index in range(self.ROWS)]})
+
+        assert qs.detect_type_mismatches(df) == []
+        assert qs.detect_inconsistent_formats(df) == []
+        assert parsed_lengths
+        assert max(parsed_lengths) < self.ROWS
+
+
 # --- Service: scoring, remediations, assess_quality ---
 
 
@@ -266,11 +321,27 @@ class TestRemediations:
         report = qs.assess_quality(df)
         assert len(report["remediations"]) == len(report["issues"])
 
-    def test_outlier_remediation_has_no_operation(self):
+    def test_outlier_remediation_maps_to_handle_outliers(self):
         df = pd.DataFrame({"v": [12, 15, 14, 13, 90, 16, 11, 14]})
         report = qs.assess_quality(df)
         outlier = next(r for r in report["remediations"] if r["issue_type"] == "outliers")
-        assert outlier["operation"] is None
+        assert outlier["operation"] == "handleOutliers"
+        assert outlier["suggestion"] == "Clip or remove 1 outlier value(s) in 'v'"
+        assert report["outlier_method"] == "iqr"
+        assert report["outlier_sensitivity"] == 1.5
+
+    def test_outlier_remediation_resolves_issue_when_applied(self):
+        """Applying handle_outliers (clip) clears the detected outlier issue."""
+        from app.services.transformation_service import handle_outliers
+
+        df = pd.DataFrame({"id": list(range(8)), "v": [12, 15, 14, 13, 90, 16, 11, 14]})
+        before = qs.assess_quality(df)
+        assert any(r["operation"] == "handleOutliers" for r in before["remediations"])
+
+        cleaned = handle_outliers(df, column="v", method="iqr", action="clip")
+        after = qs.assess_quality(cleaned)
+        assert after["issues"] == []
+        assert after["overall_score"] == 100.0
 
     def test_mostly_empty_column_remediation_is_manual(self):
         df = pd.DataFrame({"x": [1, None, None, None]})
@@ -290,8 +361,21 @@ class TestRemediations:
         issues = qs.detect_inconsistent_formats(df)
         remediations = qs.suggest_remediations(issues)
         assert len(remediations) == 1
-        assert remediations[0]["operation"] == "stringReplace"
+        assert remediations[0]["operation"] == "standardizeCase"
         assert "casing" in remediations[0]["suggestion"]
+
+    def test_casing_remediation_resolves_issue_when_applied(self):
+        """Applying standardize_case clears the inconsistent casing issue."""
+        from app.services.transformation_service import standardize_case
+
+        df = pd.DataFrame({"id": [1, 2, 3, 4], "country": ["USA", "usa", "Usa", "Canada"]})
+        before = qs.assess_quality(df)
+        assert any(r["operation"] == "standardizeCase" for r in before["remediations"])
+
+        cleaned = standardize_case(df, "country", "upper")
+        after = qs.assess_quality(cleaned)
+        assert after["issues"] == []
+        assert after["overall_score"] == 100.0
 
 
 def test_report_is_json_safe():
@@ -332,6 +416,8 @@ class TestQualityEndpoint:
         assert 0 <= body["overall_score"] <= 100
         assert body["issue_count"] == len(body["issues"])
         assert len(body["remediations"]) == len(body["issues"])
+        assert body["outlier_method"] == "iqr"
+        assert body["outlier_sensitivity"] == 1.5
         # sample_csv has a duplicate row, so at least that issue exists
         assert any(i["issue_type"] == "duplicate_rows" for i in body["issues"])
 
@@ -371,6 +457,9 @@ class TestQualityEndpoint:
             json={"outlier_method": "zscore", "outlier_sensitivity": 2.5},
         )
         assert response.status_code == 200
+        body = response.json()
+        assert body["outlier_method"] == "zscore"
+        assert body["outlier_sensitivity"] == 2.5
 
     def test_invalid_method_rejected_by_schema(self, client, project_id):
         response = client.post(f"/projects/{project_id}/quality", json={"outlier_method": "magic"})

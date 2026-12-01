@@ -110,6 +110,60 @@ class TestPrepareFormulaExpression:
         with pytest.raises(HTTPException):
             prepare_formula_expression("_dataloom_col_0 * 2", ["unit cost"])
 
+    def test_giant_constant_power_rejected(self):
+        # 10 ** 10 ** 8 asks pandas to build a hundred-million-digit integer
+        # and stalls the worker; the validator must reject it, not evaluate it.
+        with pytest.raises(HTTPException) as exc_info:
+            prepare_formula_expression("10 ** 10 ** 8", ["price"])
+        assert "too large" in exc_info.value.detail
+
+    def test_power_exponent_above_limit_rejected(self):
+        with pytest.raises(HTTPException):
+            prepare_formula_expression("10 ** 1001", ["price"])
+
+    def test_nested_constant_power_result_rejected(self):
+        # Each exponent is within the limit, but the result has ~1M digits.
+        with pytest.raises(HTTPException):
+            prepare_formula_expression("(10 ** 999) ** 1000", ["price"])
+
+    def test_ordinary_powers_still_allowed(self):
+        assert prepare_formula_expression("price ** 2", ["price"]) == "price ** 2"
+        assert prepare_formula_expression("2 ** 70", ["price"]) == "2 ** 70"
+
+    def test_small_string_repetition_allowed(self):
+        assert prepare_formula_expression('"a" * 3', ["price"]) == '"a" * 3'
+
+    def test_string_repetition_at_cap_allowed(self):
+        assert prepare_formula_expression('"a" * 100000', ["price"]) == '"a" * 100000'
+
+    def test_huge_string_repetition_rejected(self):
+        with pytest.raises(HTTPException) as exc_info:
+            prepare_formula_expression('"a" * 100001', ["price"])
+        assert "100000" in exc_info.value.detail
+
+    def test_power_folded_repetition_rejected(self):
+        with pytest.raises(HTTPException):
+            prepare_formula_expression('"a" * 10 ** 9', ["price"])
+
+    def test_subtraction_folded_repetition_rejected(self):
+        # 10 ** 9 - 1 folds to a value just under a billion; it must still
+        # read as huge, not as the 100,000 the sentinel arithmetic would
+        # otherwise produce.
+        with pytest.raises(HTTPException):
+            prepare_formula_expression('"a" * (10 ** 9 - 1)', ["price"])
+
+    def test_nested_repetition_rejected(self):
+        with pytest.raises(HTTPException):
+            prepare_formula_expression('("a" * 1000) * 101', ["price"])
+
+    def test_reversed_repetition_rejected(self):
+        with pytest.raises(HTTPException):
+            prepare_formula_expression('100001 * "a"', ["price"])
+
+    def test_concatenated_repetitions_rejected(self):
+        with pytest.raises(HTTPException):
+            prepare_formula_expression('"a" * 60000 + "b" * 60000', ["price"])
+
 
 class TestAddFormulaColumn:
     def test_arithmetic(self, sample_df):
@@ -161,7 +215,7 @@ class TestAddFormulaColumn:
         # the true result is ~30M digits and cannot fit int64, so this is
         # an overflow, not a value worth materialising.
         df = pd.DataFrame({"a": [2, 3]})
-        with pytest.raises(TransformationError, match="overflows"):
+        with pytest.raises(HTTPException, match="Power exponent is too large"):
             add_formula_column(df, "c", "a ** 99999999")
 
     def test_giant_column_exponent_rejected(self):
@@ -221,6 +275,18 @@ class TestAddFormulaColumn:
         result = add_formula_column(df, "c", "a + 1")
         assert result["c"].tolist() == [3, pd.NA]
 
+    def test_string_power_operand_returns_400_not_500(self):
+        # `10 ** -\"a\"` is rejected at evaluation; validation itself must
+        # not crash folding the string operand.
+        df = pd.DataFrame({"a": [2, 3]})
+        with pytest.raises(TransformationError, match="could not be evaluated"):
+            add_formula_column(df, "c", '10 ** -"a"')
+
+    def test_comparison_exponent_evaluates(self):
+        df = pd.DataFrame({"a": [1, 2]})
+        result = add_formula_column(df, "c", "2 ** (1 < 2)")
+        assert result["c"].tolist() == [2, 2]
+
     def test_blank_name_raises(self, sample_df):
         with pytest.raises(TransformationError, match="empty"):
             add_formula_column(sample_df, "   ", "price * 2")
@@ -253,11 +319,32 @@ class TestAddFormulaColumn:
         result = add_formula_column(df, "is_unit_cost", 'status == "unit cost"')
         assert result["is_unit_cost"].tolist() == [True, False, True]
 
+    def test_giant_constant_power_rejected_without_evaluating(self, sample_df):
+        # Must fail fast at validation: evaluating 10 ** 10 ** 8 hangs.
+        with pytest.raises(HTTPException):
+            add_formula_column(sample_df, "huge", "10 ** 10 ** 8")
+
     def test_replay_matches_direct_apply(self, sample_df):
         details = {"formula_col_params": {"column_name": "total", "expression": "price * quantity"}}
         replayed = apply_logged_transformation(sample_df, "addFormulaCol", details)
         direct = add_formula_column(sample_df, "total", "price * quantity")
         pd.testing.assert_frame_equal(replayed, direct)
+
+    def test_small_string_repetition_evaluates(self, sample_df):
+        result = add_formula_column(sample_df, "pad", '"a" * 3')
+        assert result["pad"].tolist() == ["aaa", "aaa", "aaa"]
+
+    def test_string_repetition_at_cap_evaluates(self, sample_df):
+        result = add_formula_column(sample_df, "pad", '"a" * 100000')
+        assert all(len(v) == 100000 for v in result["pad"])
+
+    def test_huge_string_repetition_rejected(self, sample_df):
+        with pytest.raises(HTTPException, match="100000"):
+            add_formula_column(sample_df, "pad", '"a" * 100001')
+
+    def test_power_folded_repetition_rejected(self, sample_df):
+        with pytest.raises(HTTPException):
+            add_formula_column(sample_df, "pad", '"a" * 10 ** 9')
 
 
 @pytest.fixture
@@ -313,6 +400,14 @@ class TestFormulaColumnEndpoint:
         )
         assert response.status_code == 400
 
+    def test_giant_power_returns_400_without_hanging(self, client, project_id):
+        response = client.post(
+            f"/projects/{project_id}/transform?preview=true",
+            json=self._payload(name="huge", expression="10 ** 10 ** 8"),
+        )
+        assert response.status_code == 400
+        assert "too large" in response.json()["detail"]
+
     def test_unknown_column_returns_400(self, client, project_id):
         response = client.post(
             f"/projects/{project_id}/transform",
@@ -326,3 +421,11 @@ class TestFormulaColumnEndpoint:
             json=self._payload(name="", expression=""),
         )
         assert response.status_code == 422
+
+    def test_huge_string_repetition_returns_400(self, client, project_id):
+        response = client.post(
+            f"/projects/{project_id}/transform?preview=true",
+            json=self._payload(name="pad", expression='"a" * 100001'),
+        )
+        assert response.status_code == 400
+        assert "100000" in response.json()["detail"]

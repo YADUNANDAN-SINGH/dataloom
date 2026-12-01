@@ -9,6 +9,8 @@ describe("stepLabel", () => {
   it("maps known operations to friendly names", () => {
     expect(stepLabel("dropDuplicate")).toBe("Drop duplicates");
     expect(stepLabel("advQueryFilter")).toBe("Advanced query");
+    expect(stepLabel("dropNa")).toBe("Drop missing");
+    expect(stepLabel("standardizeCase")).toBe("Standardize case");
   });
 
   it("falls back to the raw action type when unknown", () => {
@@ -46,6 +48,29 @@ describe("stepSummary", () => {
     expect(stepSummary("castDataType", details)).toBe("price → float");
   });
 
+  it("summarizes dropNa for selected columns and all columns", () => {
+    expect(
+      stepSummary("dropNa", {
+        operation_type: "dropNa",
+        drop_na_params: { columns: ["age", "email"] },
+      }),
+    ).toBe("age, email");
+    expect(
+      stepSummary("dropNa", {
+        operation_type: "dropNa",
+        drop_na_params: null,
+      }),
+    ).toBe("all columns");
+  });
+
+  it("summarizes standardizeCase as `column → case_type`", () => {
+    const details = {
+      operation_type: "standardizeCase",
+      standardize_case_params: { column: "city", case_type: "title" },
+    };
+    expect(stepSummary("standardizeCase", details)).toBe("city → title");
+  });
+
   it("returns an empty string when there is nothing legible", () => {
     expect(stepSummary("renameCol", { operation_type: "renameCol" })).toBe("");
     expect(stepSummary("filter", { operation_type: "filter" })).toBe("");
@@ -62,5 +87,17 @@ describe("stepFailureMessage", () => {
         reason: "Column 'x' not found",
       }),
     ).toBe("Step 2 (Drop duplicates) would fail: Column 'x' not found");
+  });
+});
+
+describe("handleOutliers step text", () => {
+  it("maps handleOutliers to its friendly label and `column · method · action` summary", () => {
+    expect(stepLabel("handleOutliers")).toBe("Handle outliers");
+
+    const details = {
+      operation_type: "handleOutliers",
+      outlier_params: { column: "score", method: "iqr", action: "clip" },
+    };
+    expect(stepSummary("handleOutliers", details)).toBe("score · iqr · clip");
   });
 });

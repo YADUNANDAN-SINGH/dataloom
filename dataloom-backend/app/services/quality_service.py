@@ -59,6 +59,11 @@ def _parses_as_date(values: pd.Series) -> pd.Series:
     return pd.to_datetime(values, errors="coerce", format="mixed").notna()
 
 
+def _parses_as_number(values: pd.Series) -> pd.Series:
+    """The numeric parse the detectors run, as a predicate for the sampled gate."""
+    return pd.to_numeric(values, errors="coerce").notna()
+
+
 def _sample_rows(mask: pd.Series) -> list[int]:
     """Return up to SAMPLE_ROWS_LIMIT 0-based positions where ``mask`` is True."""
     positions = mask.reset_index(drop=True)
@@ -217,6 +222,13 @@ def detect_type_mismatches(df: pd.DataFrame) -> list[dict[str, Any]]:
         non_null = series.dropna()
         total = len(non_null)
         if total == 0:
+            continue
+
+        # Every issue below needs a numeric or date rate of at least
+        # TYPE_PARSE_THRESHOLD: the date checks run only when nothing parses as
+        # numeric, and they skip on this same date sample. So a sample that
+        # rules out both means no issue can fire; skip the full-column parses.
+        if sample_rules_out_rate(non_null, _parses_as_number) and sample_rules_out_rate(non_null, _parses_as_date):
             continue
 
         numeric = pd.to_numeric(non_null, errors="coerce")
@@ -391,8 +403,9 @@ def detect_inconsistent_formats(df: pd.DataFrame) -> list[dict[str, Any]]:
                 )
             )
 
-        numeric_rate = pd.to_numeric(strings, errors="coerce").notna().sum() / len(strings)
-        if numeric_rate == 0 and not sample_rules_out_rate(strings, _parses_as_date):
+        # The date sample is cheap, so check it before parsing the whole column
+        # as numeric; both must pass, so the order does not change the result.
+        if not sample_rules_out_rate(strings, _parses_as_date) and not _parses_as_number(strings).any():
             dates = pd.to_datetime(strings, errors="coerce", format="mixed")
             if dates.notna().sum() / len(strings) >= TYPE_PARSE_THRESHOLD:
                 shapes = strings[dates.notna()].map(lambda v: re.sub(r"\d+", "#", v.strip()))
@@ -415,7 +428,7 @@ def suggest_remediations(issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     Where the fix is an existing transformation, ``operation`` names its
     OperationType so the frontend can wire the suggestion to the transform flow;
-    it is None where a human has to judge (outliers) or edit values.
+    it is None where a human has to edit mistyped or pattern-violating values.
     """
     remediations = []
     for issue in issues:
@@ -431,7 +444,7 @@ def suggest_remediations(issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
         elif issue_type == "missing_values":
             suggestion, operation = f"Fill or drop {count} missing value(s) in '{column}'", "fillEmpty"
         elif issue_type == "outliers":
-            suggestion, operation = f"Review {count} outlier value(s) in '{column}'", None
+            suggestion, operation = f"Clip or remove {count} outlier value(s) in '{column}'", "handleOutliers"
         elif issue_type == "type_mismatch" and issue["severity"] == "medium":
             suggestion, operation = f"Cast column '{column}' to its proper type", "castDataType"
         elif issue_type == "type_mismatch":
@@ -441,7 +454,7 @@ def suggest_remediations(issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
         elif issue.get("subtype") == "whitespace":
             suggestion, operation = f"Trim whitespace in '{column}'", "trimWhitespace"
         elif issue.get("subtype") == "casing":
-            suggestion, operation = f"Standardize casing in '{column}'", "stringReplace"
+            suggestion, operation = f"Standardize casing in '{column}'", "standardizeCase"
         else:
             suggestion, operation = f"Standardize the date format in '{column}'", "standardizeDates"
         remediations.append(
@@ -501,7 +514,8 @@ def assess_quality(
             None uses the method's conventional default.
 
     Returns:
-        ``{overall_score, issue_count, issues, remediations, column_scores}``.
+        ``{overall_score, issue_count, issues, remediations, column_scores,
+        outlier_method, outlier_sensitivity}``.
 
     Raises:
         ValueError: On an unknown outlier method or invalid pattern rule.
@@ -514,6 +528,11 @@ def assess_quality(
         *validate_patterns(df, rules or []),
         *detect_inconsistent_formats(df),
     ]
+    effective_sensitivity = (
+        outlier_sensitivity
+        if outlier_sensitivity is not None
+        else (DEFAULT_IQR_SENSITIVITY if outlier_method == "iqr" else DEFAULT_ZSCORE_SENSITIVITY)
+    )
     severity_rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}
     issues.sort(key=lambda i: severity_rank[i["severity"]])
     return {
@@ -522,4 +541,6 @@ def assess_quality(
         "issues": issues,
         "remediations": suggest_remediations(issues),
         "column_scores": _column_scores(issues, df),
+        "outlier_method": outlier_method,
+        "outlier_sensitivity": effective_sensitivity,
     }

@@ -131,6 +131,41 @@ def test_transform_del_col_on_last_column_returns_400_and_project_still_loads(cl
     assert response.json()["columns"] == ["only"]
 
 
+def test_transform_clip_numeric_on_datetime_column_returns_400_and_project_still_loads(client, tmp_path):
+    csv_path = tmp_path / "dates.csv"
+    csv_path.write_text("when,n\n2024-01-01,1\n2024-06-15,2\n2025-03-20,3\n")
+
+    with open(csv_path, "rb") as f:
+        response = client.post(
+            "/projects/upload",
+            files={"file": ("dates.csv", f, "text/csv")},
+            data={"projectName": "Dates", "projectDescription": "fixture"},
+        )
+    assert response.status_code == 200, response.text
+    project_id = response.json()["project_id"]
+
+    response = client.post(
+        f"/projects/{project_id}/transform",
+        json={
+            "operation_type": "clipNumeric",
+            "clip_numeric_params": {"column": "when", "lower": 0},
+        },
+    )
+    assert response.status_code == 400, response.text
+    assert "datetime64" in response.json()["detail"]
+
+    # The working copy must be untouched: a later read still returns the dates.
+    response = client.get(f"/projects/get/{project_id}")
+    assert response.status_code == 200, response.text
+    data = response.json()
+    when_idx = data["columns"].index("when")
+    assert [row[when_idx] for row in data["rows"]] == [
+        "2024-01-01",
+        "2024-06-15",
+        "2025-03-20",
+    ]
+
+
 def test_transform_rename_col_updates_columns(client, project_id):
     response = client.post(
         f"/projects/{project_id}/transform",
@@ -786,6 +821,37 @@ def test_transform_fill_custom_text_on_numeric_column_returns_400(client, tmp_pa
     assert "non-numeric" in response.json()["detail"]
 
 
+def test_transform_fill_custom_text_on_object_bool_column_returns_400(client, tmp_path):
+    """fillEmpty custom with a text value on a CSV boolean column with a
+    blank must be a 400: the column reads as object dtype holding Python
+    bools, so the bool-dtype guard never saw it and the old code filled it
+    with the string (HTTP 200, the column flipped to [true, "abc", false])."""
+    csv_path = tmp_path / "flags.csv"
+    with open(csv_path, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["id", "active"])
+        writer.writerow(["1", "true"])
+        writer.writerow(["2", ""])
+        writer.writerow(["3", "false"])
+    with open(csv_path, "rb") as f:
+        upload = client.post(
+            "/projects/upload",
+            files={"file": ("flags.csv", f, "text/csv")},
+            data={"projectName": "Flags", "projectDescription": "fixture"},
+        )
+    assert upload.status_code == 200, upload.text
+    pid = upload.json()["project_id"]
+    response = client.post(
+        f"/projects/{pid}/transform",
+        json={
+            "operation_type": "fillEmpty",
+            "fill_empty_params": {"index": 1, "fill_value": "abc", "strategy": "custom"},
+        },
+    )
+    assert response.status_code == 400, response.text
+    assert "boolean" in response.json()["detail"]
+
+
 def test_transform_fill_custom_list_value_returns_400(client, tmp_path):
     """A JSON array as a custom fill value reached fillna() and raised a raw
     TypeError, answered as HTTP 500. It must be a 400 instead."""
@@ -812,6 +878,61 @@ def test_transform_fill_custom_list_value_returns_400(client, tmp_path):
     )
     assert response.status_code == 400, response.text
     assert "single value" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("strategy", ["mean", "median"])
+def test_transform_fill_empty_stat_on_parquet_nullable_int64_returns_200(client, tmp_path, strategy):
+    """Parquet uploads preserve nullable Int64; fractional mean/median fills must succeed, not 500."""
+    import pandas as pd
+
+    parquet_path = tmp_path / "nullable_ints.parquet"
+    pd.DataFrame({"val": pd.Series([1, 2, pd.NA], dtype="Int64")}).to_parquet(parquet_path, index=False)
+    with open(parquet_path, "rb") as f:
+        upload = client.post(
+            "/projects/upload",
+            files={"file": ("nullable_ints.parquet", f, "application/octet-stream")},
+            data={"projectName": f"Parquet {strategy}", "projectDescription": "fixture"},
+        )
+    assert upload.status_code == 200, upload.text
+    pid = upload.json()["project_id"]
+
+    response = client.post(
+        f"/projects/{pid}/transform",
+        json={
+            "operation_type": "fillEmpty",
+            "fill_empty_params": {"index": 0, "strategy": strategy},
+        },
+    )
+    assert response.status_code == 200, response.text
+    rows = response.json()["rows"]
+    assert [row[0] for row in rows] == [1.0, 2.0, 1.5]
+
+
+def test_transform_handle_outliers_clip_on_parquet_nullable_int64_returns_200(client, tmp_path):
+    """Parquet uploads preserve nullable Int64; clipping to fractional IQR fences must succeed, not 500."""
+    import pandas as pd
+
+    parquet_path = tmp_path / "nullable_outliers.parquet"
+    pd.DataFrame({"val": pd.Series([1, 2, 3, 5, 100, pd.NA], dtype="Int64")}).to_parquet(parquet_path, index=False)
+    with open(parquet_path, "rb") as f:
+        upload = client.post(
+            "/projects/upload",
+            files={"file": ("nullable_outliers.parquet", f, "application/octet-stream")},
+            data={"projectName": "Parquet Outliers", "projectDescription": "fixture"},
+        )
+    assert upload.status_code == 200, upload.text
+    pid = upload.json()["project_id"]
+
+    response = client.post(
+        f"/projects/{pid}/transform",
+        json={
+            "operation_type": "handleOutliers",
+            "outlier_params": {"column": "val", "method": "iqr", "action": "clip"},
+        },
+    )
+    assert response.status_code == 200, response.text
+    rows = response.json()["rows"]
+    assert [row[0] for row in rows] == [1.0, 2.0, 3.0, 5.0, 9.5, None]
 
 
 def test_transform_cell_edit_with_list_value_on_mixed_column_returns_400(client, tmp_path):
@@ -901,3 +1022,16 @@ def test_transform_formula_in_range_int_allowed(client, project_id):
 
     assert response.status_code == 200, response.text
     assert "next_age" in response.json()["columns"]
+
+
+def test_transform_pivot_rejects_sum_on_text_column(client, project_id):
+    response = client.post(
+        f"/projects/{project_id}/transform",
+        json={
+            "operation_type": "pivotTables",
+            "pivot_query": {"index": "city", "value": "name", "aggfun": "sum"},
+        },
+    )
+
+    assert response.status_code == 400, response.text
+    assert "Cannot sum text column" in response.json()["detail"]
