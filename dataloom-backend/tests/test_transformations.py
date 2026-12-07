@@ -175,6 +175,24 @@ class TestFilter:
         assert len(result) == 1
         assert str(result.iloc[0]["when"]) == "2024-02-01 00:00:00"
 
+    def test_filter_invalid_timedelta_value(self):
+        # A timedelta column had no parseability check, so an unparseable
+        # value silently returned no rows for "=" and every row (NaT ones
+        # included) for "!=" — the same silent-wrong-result pair as the
+        # datetime (#619) and numeric-NaN (#659) filters.
+        df = pd.DataFrame({"dur": pd.to_timedelta(["1 days", "2 days", None])})
+        for condition in ("=", "!=", ">", "<", ">=", "<="):
+            with pytest.raises(TransformationError, match="Invalid timedelta value"):
+                apply_filter(df, "dur", condition, "garbage")
+
+    def test_filter_valid_timedelta_value_still_filters(self):
+        df = pd.DataFrame({"dur": pd.to_timedelta(["1 days", "2 days", None]), "name": ["a", "b", "c"]})
+        assert apply_filter(df, "dur", "=", "1 days")["name"].tolist() == ["a"]
+        assert apply_filter(df, "dur", ">", "1 days")["name"].tolist() == ["b"]
+        # "contains" matches the string form and is not a comparison op,
+        # so it keeps working on the unvalidated path.
+        assert apply_filter(df, "dur", "contains", "days")["name"].tolist() == ["a", "b"]
+
     def test_filter_mixed_type_column_ordering_is_client_error(self):
         df = pd.DataFrame({"a": [1, "two", 3.0]})
         with pytest.raises(TransformationError, match="Cannot apply filter condition"):
@@ -354,6 +372,10 @@ class TestAddColumn:
     def test_add_column_duplicate_name(self, sample_df):
         with pytest.raises(TransformationError, match="already exists"):
             add_column(sample_df, 1, "name")
+
+    def test_add_column_whitespace_collision(self, sample_df):
+        with pytest.raises(TransformationError, match="already exists"):
+            add_column(sample_df, 0, " name ")
 
 
 class TestDeleteColumn:
@@ -643,14 +665,18 @@ class TestChangeCellValue:
         with pytest.raises(TransformationError, match="as boolean"):
             change_cell_value(df, 0, 2, "foo")
 
-    # empty-string clears numeric cell and upcasts the column
     def test_clear_numeric_cell_stores_none(self, sample_df):
         result = change_cell_value(sample_df, 0, 2, "")
 
-        assert result.iloc[0]["age"] is None
+        assert pd.isna(result.iloc[0]["age"])
+        assert result["age"].dtype == "Int64"
 
-        # Column is upcast to object so None can coexist with remaining ints.
-        assert result["age"].dtype == object
+    def test_clear_float_cell_stores_nan_and_keeps_dtype(self):
+        df = pd.DataFrame({"name": ["A", "B", "C"], "score": [1.5, 2.5, 3.5]})
+        result = change_cell_value(df, 0, 2, "")
+
+        assert pd.isna(result.iloc[0]["score"])
+        assert pd.api.types.is_float_dtype(result["score"].dtype)
 
     def test_clear_boolean_cell_stores_missing_value_and_keeps_dtype(self):
         df = pd.DataFrame(
@@ -952,6 +978,37 @@ class TestFillEmpty:
             fill_empty(df, column_index=0, strategy="mean")
         with pytest.raises(TransformationError, match="Cannot compute median on non-numeric column"):
             fill_empty(df, column_index=0, strategy="median")
+
+    def test_fill_mean_timedelta_column_raises(self):
+        # Timedelta columns slip through the same to_numeric guard as
+        # datetimes: pandas converts them to nanosecond integers, and a
+        # null (NaT) counts as the int64 minimum, so the "mean" of
+        # [1 day, null, 3 days] came out as -3.07e18 — a garbage float
+        # written back into the duration column.
+        df = pd.DataFrame({"dur": pd.to_timedelta(["1 days", None, "3 days"])})
+        with pytest.raises(TransformationError, match="Cannot compute mean on non-numeric column"):
+            fill_empty(df, column_index=0, strategy="mean")
+
+    def test_fill_median_timedelta_column_raises(self):
+        # Median has the same hole: it filled the null with 86400000000.0
+        # (one day in nanoseconds, as a float) instead of a Timedelta.
+        df = pd.DataFrame({"dur": pd.to_timedelta(["1 days", None, "3 days"])})
+        with pytest.raises(TransformationError, match="Cannot compute median on non-numeric column"):
+            fill_empty(df, column_index=0, strategy="median")
+
+    def test_fill_custom_timedelta_column_still_works(self):
+        # Only the numeric statistics are rejected: a custom fill on a
+        # timedelta column fills a real Timedelta and must keep working.
+        df = pd.DataFrame({"dur": pd.to_timedelta(["1 days", None, "3 days"])})
+        result = fill_empty(df, fill_value="2 days", column_index=0, strategy="custom")
+        assert result["dur"].tolist() == list(pd.to_timedelta(["1 days", "2 days", "3 days"]))
+
+    def test_fill_mode_timedelta_column_still_works(self):
+        # Mode on a timedelta column fills a real Timedelta and must keep
+        # working, like mode on a datetime column.
+        df = pd.DataFrame({"dur": pd.to_timedelta(["1 days", None, "1 days"])})
+        result = fill_empty(df, column_index=0, strategy="mode")
+        assert result["dur"].tolist() == list(pd.to_timedelta(["1 days", "1 days", "1 days"]))
 
     def test_fill_mode_datetime_column_still_works(self):
         # Only the numeric statistics are rejected: mode on a datetime
@@ -1455,6 +1512,18 @@ class TestCastDataType:
         assert result["flag"].iloc[4]
         assert not result["flag"].iloc[5]
 
+    def test_cast_to_boolean_with_nulls_preserves_bool_dtype(self):
+        from app.utils.pandas_helpers import map_dtype
+
+        df = pd.DataFrame({"flag": ["true", "false", None, "true"]})
+        result = cast_data_type(df, "flag", "boolean")
+        assert str(result["flag"].dtype) == "boolean"
+        assert map_dtype(result["flag"].dtype) == "bool"
+        assert bool(result["flag"].iloc[0]) is True
+        assert bool(result["flag"].iloc[1]) is False
+        assert pd.isna(result["flag"].iloc[2])
+        assert bool(result["flag"].iloc[3]) is True
+
     def test_cast_to_boolean_rejects_unrecognised_values(self):
         df = pd.DataFrame({"flag": ["maybe", "true"]})
         with pytest.raises(TransformationError, match="Cannot interpret 'maybe' as boolean"):
@@ -1468,10 +1537,10 @@ class TestCastDataType:
     def test_cast_to_boolean_accepts_integral_floats_and_keeps_nulls(self):
         df = pd.DataFrame({"flag": [1.0, 0.0, None, ""]})
         result = cast_data_type(df, "flag", "boolean")
-        assert result["flag"].iloc[0] is True
-        assert result["flag"].iloc[1] is False
-        assert result["flag"].iloc[2] is None
-        assert result["flag"].iloc[3] is None
+        assert bool(result["flag"].iloc[0]) is True
+        assert bool(result["flag"].iloc[1]) is False
+        assert pd.isna(result["flag"].iloc[2])
+        assert pd.isna(result["flag"].iloc[3])
 
     def test_cast_to_datetime(self):
         df = pd.DataFrame({"date": ["2024-01-01", "2024-06-15"]})
@@ -1516,6 +1585,21 @@ class TestCastDataType:
         df = pd.DataFrame({"date": pd.to_datetime(["2024-01-01", "2024-06-15"])})
         with pytest.raises(TransformationError, match="nanosecond"):
             cast_data_type(df, "date", "float")
+
+    def test_cast_timedelta_to_integer_rejected(self):
+        df = pd.DataFrame({"dur": pd.to_timedelta(["1 days", "2 days", None])})
+        with pytest.raises(TransformationError, match="nanosecond"):
+            cast_data_type(df, "dur", "integer")
+
+    def test_cast_timedelta_to_float_rejected(self):
+        df = pd.DataFrame({"dur": pd.to_timedelta(["1 days", "2 days", None])})
+        with pytest.raises(TransformationError, match="nanosecond"):
+            cast_data_type(df, "dur", "float")
+
+    def test_cast_timedelta_to_string_still_allowed(self):
+        df = pd.DataFrame({"dur": pd.to_timedelta(["1 days", "2 days", None])})
+        result = cast_data_type(df, "dur", "string")
+        assert result["dur"].tolist()[:2] == ["1 days", "2 days"]
 
     def test_cast_bool_to_integer_still_allowed(self):
         df = pd.DataFrame({"flag": [True, False]})

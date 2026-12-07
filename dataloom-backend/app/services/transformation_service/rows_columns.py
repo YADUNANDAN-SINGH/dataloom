@@ -69,6 +69,15 @@ def apply_filter(df: pd.DataFrame, column: str, condition: str, value: str) -> p
             pd.to_datetime(value)
         except (ValueError, TypeError, OverflowError):
             raise TransformationError(f"Invalid datetime value: {value}") from None
+    elif pd.api.types.is_timedelta64_dtype(df[column].dtype) and condition in ("=", "!=", ">", "<", ">=", "<="):
+        # Same hole as the datetime branch above, for durations: without a
+        # parseability check, an unparseable value silently returns no rows
+        # for "=" (and every row, NaT ones included, for "!="), because a
+        # timedelta never equals a string. Validate here and reject it.
+        try:
+            pd.to_timedelta(value)
+        except (ValueError, TypeError, OverflowError):
+            raise TransformationError(f"Invalid timedelta value: {value}") from None
 
     ops = {
         "=": lambda col, val: (
@@ -220,7 +229,7 @@ def add_column(df: pd.DataFrame, index: int, name: str) -> pd.DataFrame:
     if index < 0 or index > len(df.columns):
         raise TransformationError(f"Column index {index} out of range (0-{len(df.columns)})")
 
-    if name in df.columns:
+    if any(str(col).strip() == name.strip() for col in df.columns):
         raise TransformationError(f"Column '{name}' already exists. Please choose a different name.")
 
     df = df.copy()
@@ -292,19 +301,23 @@ def change_cell_value(
     col_dtype = df[column_name].dtype
 
     if value == "" or value is None:
-        # Clearing a cell stores Python None. Numeric columns are upcast to
-        # object so None can coexist with the remaining values (int64 has no
-        # null sentinel; we upcast float64 too for consistency with the int
-        # path, even though NaN would fit natively).
-        if pd.api.types.is_integer_dtype(col_dtype) or pd.api.types.is_float_dtype(col_dtype):
-            df[column_name] = df[column_name].astype(object)
+        if pd.api.types.is_integer_dtype(col_dtype):
+            # A plain numpy int64 column has no null sentinel, and assigning
+            # None raises or upcasts to object. Use pandas' nullable Int64
+            # dtype (matching boolean) so the column stays integer.
+            df[column_name] = df[column_name].astype("Int64")
+            value = pd.NA
+        elif pd.api.types.is_float_dtype(col_dtype):
+            # Float columns already support NaN natively.
+            value = float("nan")
         elif pd.api.types.is_bool_dtype(col_dtype):
             # A plain numpy bool column has no null sentinel either, and
             # assigning None raises. Use pandas' nullable boolean dtype (the
             # same one add_row uses) so the column stays boolean.
             df[column_name] = df[column_name].astype("boolean")
-
-        value = None
+            value = None
+        else:
+            value = None
     else:
         if pd.api.types.is_integer_dtype(col_dtype):
             normalized = str(value).strip()

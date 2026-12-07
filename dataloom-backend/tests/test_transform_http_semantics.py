@@ -166,6 +166,41 @@ def test_transform_clip_numeric_on_datetime_column_returns_400_and_project_still
     ]
 
 
+def test_transform_scale_numeric_on_datetime_column_returns_400_and_project_still_loads(client, tmp_path):
+    csv_path = tmp_path / "dates.csv"
+    csv_path.write_text("when,n\n2024-01-01,1\n2024-06-15,2\n2025-03-20,3\n")
+
+    with open(csv_path, "rb") as f:
+        response = client.post(
+            "/projects/upload",
+            files={"file": ("dates.csv", f, "text/csv")},
+            data={"projectName": "Dates", "projectDescription": "fixture"},
+        )
+    assert response.status_code == 200, response.text
+    project_id = response.json()["project_id"]
+
+    response = client.post(
+        f"/projects/{project_id}/transform",
+        json={
+            "operation_type": "scaleNumeric",
+            "scale_numeric_params": {"column": "when", "method": "minmax"},
+        },
+    )
+    assert response.status_code == 400, response.text
+    assert "datetime64" in response.json()["detail"]
+
+    # The working copy must be untouched: a later read still returns the dates.
+    response = client.get(f"/projects/get/{project_id}")
+    assert response.status_code == 200, response.text
+    data = response.json()
+    when_idx = data["columns"].index("when")
+    assert [row[when_idx] for row in data["rows"]] == [
+        "2024-01-01",
+        "2024-06-15",
+        "2025-03-20",
+    ]
+
+
 def test_transform_rename_col_updates_columns(client, project_id):
     response = client.post(
         f"/projects/{project_id}/transform",
@@ -216,6 +251,42 @@ def test_transform_cast_numeric_to_datetime_returns_400(client, project_id):
     )
 
     assert response.status_code == 400, response.text
+
+
+def test_transform_cast_timedelta_to_numeric_returns_400_and_project_still_loads(client, tmp_path):
+    """Casting a timedelta column to integer/float must not silently
+    rewrite it as nanosecond counts: one day becomes 86400000000000 and
+    the null becomes the int64 minimum, the same reinterpretation the
+    datetime branch of the cast family already refuses (#665)."""
+    import io
+
+    import pandas as pd
+
+    buf = io.BytesIO()
+    pd.DataFrame({"dur": pd.to_timedelta(["2 days", None, "3 days"]), "v": [1, 2, 3]}).to_parquet(buf, index=False)
+    buf.seek(0)
+    upload = client.post(
+        "/projects/upload",
+        files={"file": ("spans.parquet", buf, "application/octet-stream")},
+        data={"projectName": "Spans", "projectDescription": "fixture"},
+    )
+    assert upload.status_code == 200, upload.text
+    pid = upload.json()["project_id"]
+    for target_type in ("integer", "float"):
+        response = client.post(
+            f"/projects/{pid}/transform",
+            json={
+                "operation_type": "castDataType",
+                "cast_data_type_params": {"column": "dur", "target_type": target_type},
+            },
+        )
+        assert response.status_code == 400, response.text
+        assert "nanosecond" in response.json()["detail"]
+    # The refused casts left the project untouched: durations intact.
+    after = client.get(f"/projects/get/{pid}")
+    assert after.status_code == 200, after.text
+    rows = after.json()["rows"]
+    assert [row[0] for row in rows] == ["P2D", None, "P3D"]
 
 
 def test_transform_unrecognised_operation_type_returns_422(client, project_id):
@@ -289,6 +360,47 @@ def test_transform_filter_nan_value_returns_400(client, project_id):
 
     assert response.status_code == 400, response.text
     assert "Invalid numeric value" in response.json()["detail"]
+
+
+def test_transform_filter_timedelta_unparseable_value_returns_400(client, tmp_path):
+    # Filtering a timedelta column for an unparseable value silently
+    # returned no rows for "=" (and every row, NaT ones included, for
+    # "!=") instead of a client error.
+    import pandas as pd
+
+    parquet_path = tmp_path / "durations.parquet"
+    pd.DataFrame(
+        {
+            "dur": pd.to_timedelta(["1 days", "2 days", None]),
+            "name": ["a", "b", "c"],
+        }
+    ).to_parquet(parquet_path, index=False)
+    with open(parquet_path, "rb") as f:
+        upload = client.post(
+            "/projects/upload",
+            files={"file": ("durations.parquet", f, "application/octet-stream")},
+            data={"projectName": "Durations", "projectDescription": "fixture"},
+        )
+    assert upload.status_code == 200, upload.text
+    pid = upload.json()["project_id"]
+
+    for condition in ("=", "!="):
+        response = client.post(
+            f"/projects/{pid}/transform",
+            json={
+                "operation_type": "filter",
+                "parameters": {"column": "dur", "condition": condition, "value": "garbage"},
+            },
+        )
+        assert response.status_code == 400, response.text
+        assert "Invalid timedelta value" in response.json()["detail"]
+
+    # The working copy must be untouched: a later read still returns the
+    # durations.
+    response = client.get(f"/projects/get/{pid}")
+    assert response.status_code == 200, response.text
+    assert response.json()["columns"] == ["dur", "name"]
+    assert [row[0] for row in response.json()["rows"]] == ["P1D", "P2D", None]
 
 
 def test_transform_change_cell_int64_overflow_returns_400(client, project_id):
@@ -788,6 +900,44 @@ def test_transform_fill_mean_on_datetime_column_returns_400(client, tmp_path):
     )
     assert response.status_code == 400, response.text
     assert "non-numeric" in response.json()["detail"]
+
+
+def test_transform_fill_mean_on_timedelta_column_returns_400(client, tmp_path):
+    """fillEmpty mean on a timedelta column must not silently write a
+    nanosecond count into it: a Parquet duration column with one empty
+    cell keeps its timedelta dtype through the upload round-trip, and
+    the old to_numeric guard let it through (HTTP 200, the missing
+    duration became -3.07e18 and the column flipped to mixed types).
+    Median has the same hole (86400000000.0, one day in nanoseconds)."""
+    import io
+
+    import pandas as pd
+
+    buf = io.BytesIO()
+    pd.DataFrame({"dur": pd.to_timedelta(["2 days", None, "3 days"]), "v": [1, 2, 3]}).to_parquet(buf, index=False)
+    buf.seek(0)
+    upload = client.post(
+        "/projects/upload",
+        files={"file": ("spans.parquet", buf, "application/octet-stream")},
+        data={"projectName": "Spans", "projectDescription": "fixture"},
+    )
+    assert upload.status_code == 200, upload.text
+    pid = upload.json()["project_id"]
+    for strategy in ("mean", "median"):
+        response = client.post(
+            f"/projects/{pid}/transform",
+            json={
+                "operation_type": "fillEmpty",
+                "fill_empty_params": {"index": 0, "strategy": strategy},
+            },
+        )
+        assert response.status_code == 400, response.text
+        assert "non-numeric" in response.json()["detail"]
+    # The refused fills left the project untouched: durations intact.
+    after = client.get(f"/projects/get/{pid}")
+    assert after.status_code == 200, after.text
+    rows = after.json()["rows"]
+    assert [row[0] for row in rows] == ["P2D", None, "P3D"]
 
 
 def test_transform_fill_custom_text_on_numeric_column_returns_400(client, tmp_path):

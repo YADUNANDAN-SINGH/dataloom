@@ -205,7 +205,10 @@ def _read_json(path: Path) -> pd.DataFrame:
                 flat[key] = _scalarize(value)
         records.append(flat)
 
-    return pd.DataFrame(records)
+    df = pd.DataFrame(records)
+    if df.columns.empty:
+        raise ValueError("JSON file contains no columns or records.")
+    return df
 
 
 def _write_json(df: pd.DataFrame, path: Path, *_ignored) -> None:
@@ -215,9 +218,41 @@ def _write_json(df: pd.DataFrame, path: Path, *_ignored) -> None:
 # --- Excel ----------------------------------------------------------------
 
 
+def _normalize_excel_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Normalize non-string Excel column labels into distinct strings.
+
+    Unlike CSV/TSV/JSON/Parquet readers, ``pd.read_excel`` preserves native cell
+    types (such as ints, floats, booleans, and datetimes) in ``df.columns``.
+    Downstream schemas, profiling, and chart builders require string column
+    names, so convert non-string labels while keeping existing string names
+    intact and disambiguating collisions (e.g. ``2024`` alongside ``"2024"``).
+    """
+    if all(isinstance(col, str) for col in df.columns):
+        return df
+
+    used = {col for col in df.columns if isinstance(col, str)}
+    normalized: list[str] = []
+    for col in df.columns:
+        if isinstance(col, str):
+            normalized.append(col)
+            continue
+        base = "Unnamed" if (pd.api.types.is_scalar(col) and pd.isna(col)) else str(col)
+        candidate = base
+        suffix = 1
+        while candidate in used:
+            candidate = f"{base}.{suffix}"
+            suffix += 1
+        used.add(candidate)
+        normalized.append(candidate)
+
+    result = df.copy(deep=False)
+    result.columns = normalized
+    return result
+
+
 def _read_xls(path: Path) -> pd.DataFrame:
     # xlrd is the only supported pandas engine for legacy binary workbooks.
-    return pd.read_excel(path, engine="xlrd")
+    return _normalize_excel_columns(pd.read_excel(path, engine="xlrd"))
 
 
 def _write_xls(df: pd.DataFrame, path: Path, *_ignored) -> None:
@@ -226,11 +261,18 @@ def _write_xls(df: pd.DataFrame, path: Path, *_ignored) -> None:
 
 def _read_xlsx(path: Path) -> pd.DataFrame:
     # Default to the first sheet; multi-sheet selection can be added later.
-    return pd.read_excel(path)
+    return _normalize_excel_columns(pd.read_excel(path))
 
 
 def _write_xlsx(df: pd.DataFrame, path: Path, *_ignored) -> None:
-    df.to_excel(path, index=False)
+    tz_cols = [col for col in df.columns if isinstance(df[col].dtype, pd.DatetimeTZDtype)]
+    if tz_cols:
+        export_df = df.copy()
+        for col in tz_cols:
+            export_df[col] = export_df[col].dt.tz_localize(None)
+        export_df.to_excel(path, index=False)
+    else:
+        df.to_excel(path, index=False)
 
 
 # --- Parquet --------------------------------------------------------------

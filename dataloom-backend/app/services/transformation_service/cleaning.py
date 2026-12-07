@@ -7,7 +7,7 @@ from datetime import date, datetime
 
 import pandas as pd
 
-from app.schemas import FillStrategy
+from app.schemas import FillStrategy, TextTransformCase
 from app.services.transformation_service.common import (
     TransformationError,
     _cast_to_bool,
@@ -128,15 +128,22 @@ def _is_non_numeric_for_statistics(series: pd.Series) -> bool:
     """True when a column must not feed the mean/median fill strategies.
 
     The mean/median branches reject a column only when ``pd.to_numeric``
-    coerces all of its values to NaN, but that guard lets datetimes and
-    booleans through: ``to_numeric`` converts datetimes to nanosecond
-    integers and booleans to 0/1 instead of NaN, so a datetime column
-    would be filled with a raw nanosecond count and a boolean column
-    with 0.5. Object columns of plain Python bools (e.g. a CSV boolean
-    column with a missing value, which pandas reads as object dtype)
-    need the same rejection.
+    coerces all of its values to NaN, but that guard lets datetimes,
+    timedeltas and booleans through: ``to_numeric`` converts datetimes and
+    timedeltas to nanosecond integers and booleans to 0/1 instead of NaN,
+    so a datetime column would be filled with a raw nanosecond count, a
+    timedelta column with the mean of its nanosecond counts (and a null
+    timedeltas NaT counts as the int64 minimum, so the "mean" is a
+    garbage negative float), and a boolean column with 0.5. Object
+    columns of plain Python bools (e.g. a CSV boolean column with a
+    missing value, which pandas reads as object dtype) need the same
+    rejection.
     """
-    if pd.api.types.is_datetime64_any_dtype(series) or pd.api.types.is_bool_dtype(series):
+    if (
+        pd.api.types.is_datetime64_any_dtype(series)
+        or pd.api.types.is_timedelta64_dtype(series)
+        or pd.api.types.is_bool_dtype(series)
+    ):
         return True
     non_null = series.dropna()
     return len(non_null) > 0 and all(isinstance(v, bool) for v in non_null)
@@ -293,6 +300,15 @@ def cast_data_type(df: pd.DataFrame, column: str, target_type: str) -> pd.DataFr
                 f"Cannot cast datetime column '{column}' to {target_type}: "
                 "dates would become nanosecond counts since 1970-01-01"
             )
+        if target_type in ("integer", "float") and pd.api.types.is_timedelta64_dtype(df[column]):
+            # Same trap as the datetime branch above: pd.to_numeric
+            # converts timedeltas to nanosecond integers instead of NaN
+            # (one day becomes 86400000000000), and a null becomes the
+            # int64 minimum, so the cast would silently rewrite the
+            # durations as meaningless counts. Refuse instead.
+            raise TransformationError(
+                f"Cannot cast timedelta column '{column}' to {target_type}: durations would become nanosecond counts"
+            )
 
         if target_type == "string":
             df[column] = df[column].astype(str)
@@ -325,7 +341,7 @@ def cast_data_type(df: pd.DataFrame, column: str, target_type: str) -> pd.DataFr
             else:
                 df[column] = coerced.astype(float)
         elif target_type == "boolean":
-            df[column] = df[column].apply(lambda v: _cast_to_bool(v, column))
+            df[column] = df[column].apply(lambda v: _cast_to_bool(v, column)).astype("boolean")
         elif target_type == "datetime":
             parsed = pd.to_datetime(df[column], errors="coerce")
             # Nulls and blank strings stay null (the same contract as the
@@ -524,3 +540,86 @@ def string_replace(df: pd.DataFrame, column: str, find_value: str, replace_value
     df = df.copy()
     df[column] = df[column].astype(str).str.replace(find_value, replace_value, regex=False)
     return df
+
+
+def text_transform(
+    df: pd.DataFrame,
+    column: str,
+    mode: str = "alphanumeric_only",
+    output_column: str | None = None,
+) -> pd.DataFrame:
+    """Apply pattern cleaning or sentence-style capitalization to a text column.
+
+    Narrowed to modes not covered by ``standardizeCase`` (which handles ``lower``,
+    ``upper``, ``title``, and ``sentence``):
+    - ``alphanumeric_only``: Strips non-alphanumeric punctuation and symbols (including
+      underscores) while preserving whitespace.
+    - ``capitalize``: Capitalizes the first character of the string and lowercases the rest.
+
+    Args:
+        df: Source DataFrame.
+        column: Column name to transform.
+        mode: Text transformation mode ('alphanumeric_only' or 'capitalize').
+        output_column: Destination column name. If omitted, transforms in-place.
+
+    Returns:
+        Transformed DataFrame.
+
+    Raises:
+        TransformationError: If the column does not exist, mode is unknown,
+            column is non-text, or output_column collides.
+    """
+    column_stripped = column.strip()
+    stripped_to_original = {col.strip(): col for col in df.columns}
+    if column_stripped not in stripped_to_original:
+        available = list(df.columns)
+        raise TransformationError(f"Column '{column}' not found. Available columns: {available}")
+    column = stripped_to_original[column_stripped]
+
+    valid_modes = {m.value for m in TextTransformCase}
+    mode_str = str(mode).lower().strip()
+    if mode_str not in valid_modes:
+        raise TransformationError(f"Unknown text transform mode: '{mode}'. Supported modes: {sorted(valid_modes)}")
+
+    target_col = column
+    if output_column is not None:
+        out_col_clean = output_column.strip()
+        if not out_col_clean:
+            raise TransformationError("output_column must not be empty or whitespace only.")
+        if out_col_clean in stripped_to_original and out_col_clean != column_stripped:
+            raise TransformationError(
+                f"Output column '{out_col_clean}' already exists in DataFrame. Please specify a distinct output_column."
+            )
+        target_col = column if out_col_clean == column_stripped else out_col_clean
+
+    series = df[column]
+    if (
+        pd.api.types.is_bool_dtype(series)
+        or (pd.api.types.is_numeric_dtype(series) and not series.isna().all())
+        or pd.api.types.is_datetime64_any_dtype(series)
+    ):
+        raise TransformationError(
+            f"Column '{column}' is not a text column. Text transformations require string or object data."
+        )
+
+    non_null = series.dropna()
+    if non_null.empty:
+        result_df = df.copy()
+        if target_col != column:
+            result_df[target_col] = pd.Series(None, index=df.index, dtype=object)
+        return result_df
+
+    result_df = df.copy()
+    mask = series.notna()
+    result_col = pd.Series(index=series.index, dtype=object)
+    str_series = series.loc[mask].astype(str)
+
+    if mode_str == TextTransformCase.capitalize.value:
+        transformed = str_series.str.capitalize()
+    else:
+        # Explicitly strip punctuation and underscores while preserving whitespace
+        transformed = str_series.str.replace(r"[^\w\s]|_", "", regex=True)
+
+    result_col.loc[mask] = transformed
+    result_df[target_col] = result_col.where(mask, None)
+    return result_df

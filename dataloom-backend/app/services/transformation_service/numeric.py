@@ -214,6 +214,15 @@ def scale_numeric(
             f"Column '{column}' is boolean. Feature scaling requires continuous or discrete numeric data."
         )
     if not pd.api.types.is_numeric_dtype(series):
+        # Datetime and timedelta columns are not numeric, but pd.to_numeric
+        # converts them to nanosecond integers instead of NaN, so the
+        # coercion below would let them through and the column would come
+        # back as scaled nanosecond counts. Reject them here, before the
+        # coercion (the same trap _is_non_numeric_for_statistics guards for
+        # the fillEmpty mean/median strategies, and the one handleOutliers
+        # and clipNumeric reject).
+        if pd.api.types.is_datetime64_any_dtype(series) or pd.api.types.is_timedelta64_dtype(series):
+            raise TransformationError(f"Column '{column}' is {series.dtype}. Feature scaling requires numeric data.")
         non_null_raw = series.dropna()
         if not non_null_raw.empty:
             numeric_series = pd.to_numeric(non_null_raw, errors="coerce")
@@ -477,6 +486,9 @@ def encode_categorical(
                 f"which exceeds the safety limit of {max_categories}. "
                 "Please increase max_categories if intentional or filter the dataset first."
             )
+
+        if drop_first and num_categories < 2:
+            raise TransformationError(f"Cannot use drop_first=True on column '{column}' with only 1 unique category.")
 
         prefix_str = prefix.strip() if prefix and prefix.strip() else column
         str_distinct = [str(cat) for cat in distinct_categories]
@@ -787,24 +799,31 @@ def bin_numeric(
             )
             binned = _cat_to_object_series(cat_series, use_str=(labels is None))
     elif method_str == "equal_frequency":
-        try:
-            cat_series = pd.qcut(
-                series_numeric,
-                q=bins,
-                labels=labels if labels is not None else False,
-                duplicates="drop",
-            )
-        except ValueError as err:
-            if (
-                "Bin labels must be one fewer than the number of bin edges" in str(err)
-                or "duplicate" in str(err).lower()
-            ):
-                raise TransformationError(
-                    "Equal frequency binning produced duplicate quantile boundaries. "
-                    "Try using fewer bins or omitting custom labels."
-                ) from err
-            raise TransformationError(f"Equal frequency binning failed: {err}") from err
-        binned = _cat_to_object_series(cat_series, use_str=(labels is None))
+        min_val = non_null.min()
+        max_val = non_null.max()
+        if min_val == max_val:
+            val_label = labels[0] if labels is not None else f"[{min_val}]"
+            binned = pd.Series(val_label, index=series_numeric.index, dtype=object)
+            binned[series_numeric.isna()] = None
+        else:
+            try:
+                cat_series = pd.qcut(
+                    series_numeric,
+                    q=bins,
+                    labels=labels if labels is not None else False,
+                    duplicates="drop",
+                )
+            except ValueError as err:
+                if (
+                    "Bin labels must be one fewer than the number of bin edges" in str(err)
+                    or "duplicate" in str(err).lower()
+                ):
+                    raise TransformationError(
+                        "Equal frequency binning produced duplicate quantile boundaries. "
+                        "Try using fewer bins or omitting custom labels."
+                    ) from err
+                raise TransformationError(f"Equal frequency binning failed: {err}") from err
+            binned = _cat_to_object_series(cat_series, use_str=(labels is None))
     elif method_str == "custom":
         try:
             cat_series = pd.cut(
