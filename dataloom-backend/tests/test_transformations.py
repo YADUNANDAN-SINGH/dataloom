@@ -1003,6 +1003,20 @@ class TestFillEmpty:
         result = fill_empty(df, fill_value="2 days", column_index=0, strategy="custom")
         assert result["dur"].tolist() == list(pd.to_timedelta(["1 days", "2 days", "3 days"]))
 
+    def test_fill_custom_timedelta_column_rejects_non_duration(self):
+        # A timedelta column fell through to the passthrough: a text value
+        # silently rewrote it as object dtype holding a mix of Timedelta
+        # and plain strings, and a number was stored as-is — the same
+        # silent corruption the datetime and numeric branches already
+        # reject. Only real durations (Timedelta, parseable strings) fill.
+        df = pd.DataFrame({"dur": pd.to_timedelta(["1 days", None, "3 days"])})
+        with pytest.raises(TransformationError, match="Cannot fill timedelta column"):
+            fill_empty(df, fill_value="abc", column_index=0, strategy="custom")
+        with pytest.raises(TransformationError, match="Cannot fill timedelta column"):
+            fill_empty(df, fill_value=5, column_index=0, strategy="custom")
+        result = fill_empty(df, fill_value=pd.Timedelta("2 days"), column_index=0, strategy="custom")
+        assert result["dur"].tolist() == list(pd.to_timedelta(["1 days", "2 days", "3 days"]))
+
     def test_fill_mode_timedelta_column_still_works(self):
         # Mode on a timedelta column fills a real Timedelta and must keep
         # working, like mode on a datetime column.
@@ -1455,6 +1469,23 @@ class TestCastDataType:
         assert result["age"].iloc[0] == "30"
         assert result["age"].iloc[1] == "25"
 
+    def test_cast_to_string_preserves_missing_values(self):
+        df = pd.DataFrame(
+            {
+                "obj": ["hello", None, np.nan],
+                "flt": [1.5, np.nan, 2.5],
+                "nullable_int": pd.Series([10, pd.NA, 30], dtype="Int64"),
+                "dt": pd.to_datetime(["2024-01-01", None, "2024-01-03"]),
+            }
+        )
+
+        for col in ("obj", "flt", "nullable_int", "dt"):
+            result = cast_data_type(df, col, "string")
+            assert isinstance(result[col].iloc[0], str)
+            assert pd.isna(result[col].iloc[1])
+
+        assert pd.isna(cast_data_type(df, "obj", "string")["obj"].iloc[2])
+
     def test_cast_to_integer(self):
         df = pd.DataFrame({"val": ["1", "2", None]})
         result = cast_data_type(df, "val", "integer")
@@ -1775,6 +1806,18 @@ class TestStandardizeDates:
         df = pd.DataFrame({"d": ["2026-05-20", "03/04/2026", "26-03-2026"]})
         result = standardize_dates(df, "d", "iso")
         assert result["d"].tolist() == ["2026-05-20", "2026-04-03", "2026-03-26"]
+
+    def test_year_first_dates_are_not_read_day_first(self):
+        """26-03-2026 makes the column day-first, but 2026-02-03 is still 3 February."""
+        df = pd.DataFrame({"d": ["2026-02-03", "26-03-2026", "2026-02-03 10:30:00"]})
+        result = standardize_dates(df, "d", "iso")
+        assert result["d"].tolist() == ["2026-02-03", "2026-03-26", "2026-02-03"]
+
+    def test_year_first_dates_with_mixed_offsets_are_not_read_day_first(self):
+        """The per-value fallback for mixed UTC offsets keeps year-first dates too."""
+        df = pd.DataFrame({"d": ["2026-02-03T10:00:00+05:30", "2026-02-03T10:00:00Z", "26-03-2026"]})
+        result = standardize_dates(df, "d", "iso")
+        assert result["d"].tolist() == ["2026-02-03", "2026-02-03", "2026-03-26"]
 
     def test_unparseable_values_survive_verbatim(self):
         df = pd.DataFrame({"d": ["2026-05-20", "UNKNOWN", "Yesterday", "26-03-2026"]})
@@ -2128,3 +2171,26 @@ class TestStringReplace:
         result = string_replace(sample_df, "city", "New York", "Los Angeles")
         assert result.columns.tolist() == sample_df.columns.tolist()
         assert len(result) == len(sample_df)
+
+    def test_preserves_missing_values_across_dtypes(self):
+        df = pd.DataFrame(
+            {
+                "text": ["foo", None, np.nan, "nan"],
+                "num": [1.5, np.nan, 2.5, 3.5],
+                "nullable_int": pd.Series([10, pd.NA, 30, 40], dtype="Int64"),
+            }
+        )
+
+        text_res = string_replace(df, "text", "nan", "missing_label")
+        assert text_res["text"].iloc[0] == "foo"
+        assert pd.isna(text_res["text"].iloc[1])
+        assert pd.isna(text_res["text"].iloc[2])
+        assert text_res["text"].iloc[3] == "missing_label"
+
+        num_res = string_replace(df, "num", "1", "9")
+        assert num_res["num"].iloc[0] == "9.5"
+        assert pd.isna(num_res["num"].iloc[1])
+
+        int_res = string_replace(df, "nullable_int", "10", "99")
+        assert int_res["nullable_int"].iloc[0] == "99"
+        assert pd.isna(int_res["nullable_int"].iloc[1])

@@ -13,6 +13,8 @@ from app.services.transformation_service.common import (
     _cast_to_bool,
     _is_nullable_integer_dtype,
     _parse_bool,
+    _resolve_column,
+    _resolve_output_column,
 )
 from app.utils.pandas_helpers import parse_datetime_column
 
@@ -95,6 +97,18 @@ def _coerce_custom_fill_value(value, column: pd.Series, column_name: str, *, coe
             except (ValueError, TypeError, OverflowError):
                 pass
         raise TransformationError(f"Cannot fill datetime column '{column_name}' with {value!r}. Expected a date value.")
+
+    if pd.api.types.is_timedelta64_dtype(dtype):
+        if isinstance(value, pd.Timedelta):
+            return value
+        if isinstance(value, str):
+            try:
+                return pd.to_timedelta(value)
+            except (ValueError, TypeError, OverflowError):
+                pass
+        raise TransformationError(
+            f"Cannot fill timedelta column '{column_name}' with {value!r}. Expected a duration value."
+        )
 
     if pd.api.types.is_numeric_dtype(dtype):
         if isinstance(value, bool):
@@ -311,7 +325,9 @@ def cast_data_type(df: pd.DataFrame, column: str, target_type: str) -> pd.DataFr
             )
 
         if target_type == "string":
-            df[column] = df[column].astype(str)
+            series = df[column]
+            # Preserve missing values as null rather than turning None/NaN/<NA>/NaT into strings.
+            df[column] = series.astype(str).astype(object).where(series.notna(), None)
         elif target_type in ("integer", "float"):
             coerced = pd.to_numeric(df[column], errors="coerce")
             # Nulls and blank strings stay null (the same contract as the
@@ -538,7 +554,10 @@ def string_replace(df: pd.DataFrame, column: str, find_value: str, replace_value
         raise TransformationError("find_value must not be empty")
 
     df = df.copy()
-    df[column] = df[column].astype(str).str.replace(find_value, replace_value, regex=False)
+    series = df[column]
+    # Preserve missing values rather than turning NaN/None/<NA> into literal strings.
+    replaced = series.astype(str).str.replace(find_value, replace_value, regex=False)
+    df[column] = replaced.astype(object).where(series.notna(), series)
     return df
 
 
@@ -569,28 +588,14 @@ def text_transform(
         TransformationError: If the column does not exist, mode is unknown,
             column is non-text, or output_column collides.
     """
-    column_stripped = column.strip()
-    stripped_to_original = {col.strip(): col for col in df.columns}
-    if column_stripped not in stripped_to_original:
-        available = list(df.columns)
-        raise TransformationError(f"Column '{column}' not found. Available columns: {available}")
-    column = stripped_to_original[column_stripped]
+    column = _resolve_column(df, column)
 
     valid_modes = {m.value for m in TextTransformCase}
     mode_str = str(mode).lower().strip()
     if mode_str not in valid_modes:
         raise TransformationError(f"Unknown text transform mode: '{mode}'. Supported modes: {sorted(valid_modes)}")
 
-    target_col = column
-    if output_column is not None:
-        out_col_clean = output_column.strip()
-        if not out_col_clean:
-            raise TransformationError("output_column must not be empty or whitespace only.")
-        if out_col_clean in stripped_to_original and out_col_clean != column_stripped:
-            raise TransformationError(
-                f"Output column '{out_col_clean}' already exists in DataFrame. Please specify a distinct output_column."
-            )
-        target_col = column if out_col_clean == column_stripped else out_col_clean
+    target_col = _resolve_output_column(df, column, output_column)
 
     series = df[column]
     if (

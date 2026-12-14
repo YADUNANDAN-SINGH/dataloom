@@ -10,6 +10,7 @@ from app.services.transformation_service.common import (
     _has_stripped_column,
     _is_nullable_integer_dtype,
     _resolve_column,
+    _resolve_output_column,
 )
 from app.utils.logging import get_logger
 
@@ -441,12 +442,7 @@ def encode_categorical(
         TransformationError: If the column is missing, category count exceeds max_categories in one_hot,
             output column name collides with existing columns, or method is invalid.
     """
-    column_stripped = column.strip()
-    stripped_to_original = {col.strip(): col for col in df.columns}
-    if column_stripped not in stripped_to_original:
-        available = list(df.columns)
-        raise TransformationError(f"Column '{column}' not found. Available columns: {available}")
-    column = stripped_to_original[column_stripped]
+    column = _resolve_column(df, column)
 
     valid_methods = {"one_hot", "label", "frequency"}
     method_str = str(method).lower().strip()
@@ -491,14 +487,14 @@ def encode_categorical(
             raise TransformationError(f"Cannot use drop_first=True on column '{column}' with only 1 unique category.")
 
         prefix_str = prefix.strip() if prefix and prefix.strip() else column
-        str_distinct = [str(cat) for cat in distinct_categories]
-        categories_to_encode = str_distinct[1:] if drop_first else str_distinct
+        raw_categories = distinct_categories[1:] if drop_first else distinct_categories
+        categories_to_encode = [str(cat) for cat in raw_categories]
 
         dummy_col_names = [f"{prefix_str}_{cat}" for cat in categories_to_encode]
         collisions = [
             col
             for col in dummy_col_names
-            if col.strip() in stripped_to_original and stripped_to_original[col.strip()] != column
+            if any(existing != column and existing.strip() == col.strip() for existing in df.columns)
         ]
         if collisions:
             raise TransformationError(
@@ -510,24 +506,15 @@ def encode_categorical(
         left = df.iloc[:, :col_pos]
         right = df.iloc[:, col_pos + 1 :]
         dummy_dict = {
-            f"{prefix_str}_{cat}": (
-                ((series.astype(str) == str(cat)) if use_string_keys else (series == cat)) & series.notna()
+            f"{prefix_str}_{str_cat}": (
+                ((series.astype(str) == str_cat) if use_string_keys else (series == raw_cat)) & series.notna()
             ).astype(int)
-            for cat in categories_to_encode
+            for raw_cat, str_cat in zip(raw_categories, categories_to_encode, strict=True)
         }
         dummy_df = pd.DataFrame(dummy_dict, index=df.index)
         return pd.concat([left, dummy_df, right], axis=1)
 
-    target_col = column
-    if output_column is not None:
-        out_col_clean = output_column.strip()
-        if not out_col_clean:
-            raise TransformationError("output_column must not be empty or whitespace only.")
-        if out_col_clean in stripped_to_original and out_col_clean != column_stripped:
-            raise TransformationError(
-                f"Output column '{out_col_clean}' already exists in DataFrame. Please specify a distinct output_column."
-            )
-        target_col = column if out_col_clean == column_stripped else out_col_clean
+    target_col = _resolve_output_column(df, column, output_column)
 
     if non_null.empty:
         if target_col != column:
@@ -578,12 +565,7 @@ def math_transform(
         TransformationError: If the column does not exist, is not numeric, values violate
             domain constraints (e.g. non-positive values for log), or output column collides.
     """
-    column_stripped = column.strip()
-    stripped_to_original = {col.strip(): col for col in df.columns}
-    if column_stripped not in stripped_to_original:
-        available = list(df.columns)
-        raise TransformationError(f"Column '{column}' not found. Available columns: {available}")
-    column = stripped_to_original[column_stripped]
+    column = _resolve_column(df, column)
 
     valid_funcs = {"log", "log10", "log1p", "exp", "sqrt", "abs"}
     func_str = str(func).lower().strip()
@@ -611,16 +593,7 @@ def math_transform(
     else:
         series_numeric = series
 
-    target_col = column
-    if output_column is not None:
-        out_col_clean = output_column.strip()
-        if not out_col_clean:
-            raise TransformationError("output_column must not be empty or whitespace only.")
-        if out_col_clean in stripped_to_original and out_col_clean != column_stripped:
-            raise TransformationError(
-                f"Output column '{out_col_clean}' already exists in DataFrame. Please specify a distinct output_column."
-            )
-        target_col = column if out_col_clean == column_stripped else out_col_clean
+    target_col = _resolve_output_column(df, column, output_column)
 
     non_null = series_numeric.dropna()
     if not non_null.empty:
@@ -702,12 +675,7 @@ def bin_numeric(
         TransformationError: If the column is missing, non-numeric, parameters are invalid,
             or output column collides with an existing column.
     """
-    column_stripped = column.strip()
-    stripped_to_original = {col.strip(): col for col in df.columns}
-    if column_stripped not in stripped_to_original:
-        available = list(df.columns)
-        raise TransformationError(f"Column '{column}' not found. Available columns: {available}")
-    column = stripped_to_original[column_stripped]
+    column = _resolve_column(df, column)
 
     valid_methods = {"equal_width", "equal_frequency", "custom"}
     method_str = str(method).lower().strip()
@@ -734,16 +702,7 @@ def bin_numeric(
         if labels is not None and len(labels) != bins:
             raise TransformationError(f"Number of labels ({len(labels)}) must equal bins ({bins})")
 
-    target_col = column
-    if output_column is not None:
-        out_col_clean = output_column.strip()
-        if not out_col_clean:
-            raise TransformationError("output_column must not be empty or whitespace only.")
-        if out_col_clean in stripped_to_original and out_col_clean != column_stripped:
-            raise TransformationError(
-                f"Output column '{out_col_clean}' already exists in DataFrame. Please specify a distinct output_column."
-            )
-        target_col = column if out_col_clean == column_stripped else out_col_clean
+    target_col = _resolve_output_column(df, column, output_column)
 
     series = df[column]
     if pd.api.types.is_bool_dtype(series):
