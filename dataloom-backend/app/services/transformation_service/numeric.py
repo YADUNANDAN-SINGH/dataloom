@@ -26,6 +26,8 @@ def handle_outliers(
     lower_percentile: float | None = None,
     upper_percentile: float | None = None,
     flag_column: str | None = None,
+    *,
+    validate_new_input: bool = True,
 ) -> pd.DataFrame:
     """Detect and remediate statistical outliers in a numeric column.
 
@@ -45,6 +47,9 @@ def handle_outliers(
         lower_percentile: Lower quantile for percentile method (default 0.01).
         upper_percentile: Upper quantile for percentile method (default 0.99).
         flag_column: Custom name for the boolean indicator column when action='flag'.
+        validate_new_input: Reject non-finite values. Replay of an
+            already-recorded step passes ``False`` so a history saved before
+            the check existed still restores as recorded.
 
     Returns:
         New transformed DataFrame with outliers remediated.
@@ -92,6 +97,16 @@ def handle_outliers(
             )
 
     non_null = series.dropna()
+    # Non-finite values (inf/-inf) silently corrupt the zscore and percentile
+    # methods: zscore's mean becomes inf and its std NaN, so no value is ever
+    # flagged; percentile's 0.99 quantile is inf itself, so inf is never
+    # above the upper bound. Reject them instead of returning silently wrong
+    # data, mirroring scale_numeric. NaN stays allowed — it is excluded from
+    # the statistics and preserved in place below.
+    if validate_new_input and ((non_null == float("inf")) | (non_null == float("-inf"))).any():
+        raise TransformationError(
+            f"Column '{column}' contains non-finite values (inf or -inf). Outlier detection requires finite values."
+        )
     if len(non_null) < 4:
         logger.warning(
             "Column '%s' has fewer than 4 non-null values (%d); skipping outlier detection.", column, len(non_null)
@@ -649,6 +664,8 @@ def bin_numeric(
     include_lowest: bool = True,
     right: bool = True,
     output_column: str | None = None,
+    *,
+    validate_new_input: bool = True,
 ) -> pd.DataFrame:
     """Discretize and bin numeric column values into intervals or categorical labels.
 
@@ -667,6 +684,9 @@ def bin_numeric(
         include_lowest: Whether first interval includes left edge.
         right: Whether intervals include right boundary.
         output_column: Destination column name. If omitted, transforms in-place.
+        validate_new_input: Reject duplicate labels. Replay of an
+            already-recorded step passes ``False`` so a history saved before
+            the check existed still restores as recorded.
 
     Returns:
         Transformed DataFrame.
@@ -701,6 +721,16 @@ def bin_numeric(
             raise TransformationError(f"bins must be an integer between 2 and 100, got: {bins}")
         if labels is not None and len(labels) != bins:
             raise TransformationError(f"Number of labels ({len(labels)}) must equal bins ({bins})")
+
+    if validate_new_input and labels is not None and len(set(labels)) != len(labels):
+        # pandas requires unique labels for ordered bins: equal_width let the
+        # raw ValueError escape (HTTP 500), while equal_frequency blamed
+        # duplicate quantile boundaries. Reject up front with a clear error
+        # for every method. Recorded steps replay without the check: a
+        # constant or all-null column never reaches pandas' uniqueness
+        # check, so such a step could be saved before this guard existed.
+        duplicates = sorted({label for label in labels if labels.count(label) > 1})
+        raise TransformationError(f"labels must be unique, got duplicates: {duplicates}")
 
     target_col = _resolve_output_column(df, column, output_column)
 
@@ -798,4 +828,173 @@ def bin_numeric(
 
     result_df = df.copy()
     result_df[target_col] = binned
+    return result_df
+
+
+_ROLLING_FUNCS = {
+    "mean": lambda r: r.mean(),
+    "sum": lambda r: r.sum(),
+    "min": lambda r: r.min(),
+    "max": lambda r: r.max(),
+    "std": lambda r: r.std(),
+    "median": lambda r: r.median(),
+}
+
+_CUMULATIVE_FUNCS = {
+    "cumsum": lambda s: s.cumsum(),
+    "cummax": lambda s: s.cummax(),
+    "cummin": lambda s: s.cummin(),
+}
+
+
+def rolling_window(
+    df: pd.DataFrame,
+    column: str,
+    func: str = "mean",
+    window_size: int = 3,
+    min_periods: int | None = None,
+    center: bool = False,
+    output_column: str | None = None,
+) -> pd.DataFrame:
+    """Compute a rolling or cumulative window aggregation over a numeric column.
+
+    Supports rolling ``mean``, ``sum``, ``min``, ``max``, ``std``, ``median``
+    as well as cumulative ``cumsum``, ``cummax``, ``cummin``.
+
+    Args:
+        df: Source DataFrame.
+        column: Numeric column name to aggregate.
+        func: Aggregation function name.
+        window_size: Rolling window size (must be >= 1 and <= 1000). Ignored for cumulative functions.
+        min_periods: Minimum observations in window required to have a value. Defaults to ``window_size``.
+        center: Whether to set the window labels at the center of the window.
+        output_column: Destination column name. Defaults to ``{column}_{func}``.
+            Pass the column name itself to overwrite in-place.
+
+    Returns:
+        Transformed DataFrame.
+
+    Raises:
+        TransformationError: If column is missing/non-numeric, parameters are invalid,
+            or output_column collides with an existing column.
+    """
+    column = _resolve_column(df, column)
+    func_str = str(func).lower().strip()
+    if func_str not in _ROLLING_FUNCS and func_str not in _CUMULATIVE_FUNCS:
+        supported = sorted({*_ROLLING_FUNCS, *_CUMULATIVE_FUNCS})
+        raise TransformationError(f"Unknown rolling function: '{func}'. Supported: {supported}")
+
+    if window_size < 1 or window_size > 1000:
+        raise TransformationError("window_size must be between 1 and 1000.")
+    if min_periods is not None:
+        if min_periods < 1:
+            raise TransformationError("min_periods must be at least 1.")
+        if func_str in _ROLLING_FUNCS and min_periods > window_size:
+            raise TransformationError(f"min_periods ({min_periods}) cannot exceed window_size ({window_size}).")
+
+    destination = output_column if output_column is not None else f"{column}_{func_str}"
+    target_col = _resolve_output_column(df, column, destination)
+
+    series = df[column]
+    if (
+        pd.api.types.is_bool_dtype(series)
+        or pd.api.types.is_datetime64_any_dtype(series)
+        or pd.api.types.is_timedelta64_dtype(series)
+    ):
+        raise TransformationError(f"Column '{column}' is not a numeric column. Rolling window requires numeric data.")
+
+    if pd.api.types.is_numeric_dtype(series):
+        # Cumulative extrema select existing values. Casting int64 to float can change them.
+        numeric_series = series if func_str in {"cummin", "cummax"} else series.astype(float)
+    else:
+        non_null = series.dropna()
+        numeric_series = pd.to_numeric(series, errors="coerce")
+        if not non_null.empty and numeric_series.loc[non_null.index].isna().any():
+            raise TransformationError(
+                f"Column '{column}' contains non-numeric values. Rolling window requires numeric data."
+            )
+
+    if func_str in _CUMULATIVE_FUNCS:
+        computed = _CUMULATIVE_FUNCS[func_str](numeric_series)
+    else:
+        roller = numeric_series.rolling(window=window_size, min_periods=min_periods, center=center)
+        computed = _ROLLING_FUNCS[func_str](roller)
+
+    result_df = df.copy()
+    result_df[target_col] = computed
+    return result_df
+
+
+_VALID_RANK_METHODS = {"average", "min", "max", "first", "dense"}
+_VALID_RANK_NA_OPTIONS = {"keep", "top", "bottom"}
+
+
+def rank_numeric(
+    df: pd.DataFrame,
+    column: str,
+    method: str = "average",
+    ascending: bool = True,
+    pct: bool = False,
+    na_option: str = "keep",
+    output_column: str | None = None,
+) -> pd.DataFrame:
+    """Compute numerical ranks or percentile ranks for a numeric column.
+
+    Supports tie-breaking via ``average``, ``min``, ``max``, ``first``, and ``dense``,
+    optional ascending/descending order, percentile scaling (``pct=True``), and
+    missing-value placement (``keep``, ``top``, ``bottom``).
+
+    Args:
+        df: Source DataFrame.
+        column: Numeric column name to rank.
+        method: Tie-breaking method: 'average', 'min', 'max', 'first', or 'dense'.
+        ascending: Whether to rank in ascending order.
+        pct: If True, compute percentile ranks in (0, 1].
+        na_option: How to handle NaN values: 'keep', 'top', or 'bottom'.
+        output_column: Destination column name. Defaults to ``{column}_pct_rank``
+            when ``pct=True`` or ``{column}_rank`` otherwise. Pass the column name
+            itself to overwrite in-place.
+
+    Returns:
+        Transformed DataFrame.
+
+    Raises:
+        TransformationError: If column is missing/non-numeric, parameters are invalid,
+            or output_column collides with an existing column.
+    """
+    column = _resolve_column(df, column)
+    method_str = str(method).lower().strip()
+    if method_str not in _VALID_RANK_METHODS:
+        raise TransformationError(f"Unknown rank method: '{method}'. Supported: {sorted(_VALID_RANK_METHODS)}")
+
+    na_str = str(na_option).lower().strip()
+    if na_str not in _VALID_RANK_NA_OPTIONS:
+        raise TransformationError(f"Unknown na_option: '{na_option}'. Supported: {sorted(_VALID_RANK_NA_OPTIONS)}")
+
+    suffix = "pct_rank" if pct else "rank"
+    destination = output_column if output_column is not None else f"{column}_{suffix}"
+    target_col = _resolve_output_column(df, column, destination)
+
+    series = df[column]
+    if (
+        pd.api.types.is_bool_dtype(series)
+        or pd.api.types.is_datetime64_any_dtype(series)
+        or pd.api.types.is_timedelta64_dtype(series)
+    ):
+        raise TransformationError(f"Column '{column}' is not a numeric column. Ranking requires numeric data.")
+
+    if pd.api.types.is_numeric_dtype(series):
+        numeric_series = series
+    else:
+        non_null = series.dropna()
+        numeric_series = pd.to_numeric(series, errors="coerce")
+        if not non_null.empty and numeric_series.loc[non_null.index].isna().any():
+            raise TransformationError(f"Column '{column}' contains non-numeric values. Ranking requires numeric data.")
+
+    ranked = numeric_series.rank(method=method_str, ascending=ascending, pct=pct, na_option=na_str)
+    if not pct and method_str in {"min", "max", "first", "dense"}:
+        ranked = ranked.astype("Int64")
+
+    result_df = df.copy()
+    result_df[target_col] = ranked
     return result_df

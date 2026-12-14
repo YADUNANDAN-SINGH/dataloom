@@ -13,6 +13,11 @@ class FilterCondition(StrEnum):
     GTE = ">="
     LTE = "<="
     CONTAINS = "contains"
+    NOT_CONTAINS = "not_contains"
+    STARTS_WITH = "starts_with"
+    ENDS_WITH = "ends_with"
+    IS_EMPTY = "is_empty"
+    IS_NOT_EMPTY = "is_not_empty"
 
 
 class OperationType(StrEnum):
@@ -49,6 +54,11 @@ class OperationType(StrEnum):
     mathTransform = "mathTransform"
     binNumeric = "binNumeric"
     textTransform = "textTransform"
+    splitCol = "splitCol"
+    concatCols = "concatCols"
+    extractDatePart = "extractDatePart"
+    rollingWindow = "rollingWindow"
+    rankNumeric = "rankNumeric"
 
 
 class DropDup(StrEnum):
